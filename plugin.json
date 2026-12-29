@@ -1,0 +1,12 @@
+{
+  "name": "hepcat-gpt",
+  "displayName": "Hepcat GPT",
+  "version": "2.0.0",
+  "description": "Standalone QQ Bot gateway powered by OpenAI Responses API with 3-layer append-only ledger + objective person Wiki memory v2 (4-person batch compilation), decoupled background affinity with anti-abuse & anti-pollution guards, autonomous sticker-stealing & Vision auto-labeling, persona style mimicry, ONNX-gated smart chime-in & per-group follow-up overrides, Web UI, and OneBot v11 / SnowLuma.",
+  "logo": "assets/logo.png",
+  "suggestedPrompts": [
+    "Open the Hepcat GPT control panel to check status, OpenAI cost/Token usage, memories, and profiles",
+    "Configure OpenAI Responses API model, budget, per-group chime/follow-up overrides, and group whitelist settings",
+    "Manage personas, stolen stickers with Vision auto-labeling, style mimicry, or weekly memory audit behavior"
+  ]
+}

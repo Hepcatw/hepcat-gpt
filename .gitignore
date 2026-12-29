@@ -1,0 +1,27 @@
+# Dependencies & local ML models (including symlinks)
+node_modules
+models
+__pycache__/
+*.py[cod]
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Runtime logs, databases & sensitive configs
+*.log
+*.tmp.*
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.local
+bot-config.json
+data/
+rules/AGENTS.md
+start-gpt.sh
+start-gpt-panel.sh

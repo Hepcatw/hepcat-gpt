@@ -249,7 +249,10 @@ export function createGatewayReports(ctx) {
     });
   }
 
-  async function queryQuotaSnapshot(evt, cfg) {
+  async function queryQuotaSnapshot(evt, cfg, { background = false } = {}) {
+    // A scheduled probe has no chat context. Never load, borrow or create a
+    // conversation (especially the owner's coding session) just to read quota.
+    if (background) return queryQuotaCli();
     const isGroup = Boolean(evt.message_type === "group" && evt.group_id);
     const isOwnerPrivate = Boolean(!isGroup && cfg.ownerQQ && String(evt.user_id) === String(cfg.ownerQQ));
     const targetKey = isGroup
@@ -296,6 +299,10 @@ export function createGatewayReports(ctx) {
     }
 
     // 3. Fallback to lightweight `agy usage` CLI (replaces heavy `agy -p /quota`)
+    return queryQuotaCli();
+  }
+
+  async function queryQuotaCli() {
     const { stdout, stderr } = await execFileAsync(resolveAgyBinary(), ["usage"], {
       timeout: 30000,
       env: { ...process.env, PATH: "/usr/local/bin:/usr/bin:/bin" },
@@ -606,27 +613,28 @@ export function createGatewayReports(ctx) {
     const actions = [];
     let abortedChats = 0;
 
+    // Cancel only the selected requests before disposing their client.
+    for (const k of new Set([...activeChatRuns.keys(), ...chatQueues.keys()])) {
+      const isPrivate = String(k).startsWith("private:");
+      const isGroup = String(k).startsWith("group:");
+      if (!isPrivate && !isGroup) continue;
+      const usesOwner = openAiMode ? isPrivate
+        : (activeChatRuns.get(k)?.ownerWorker ?? (isPrivate && String(k).split(":")[1] === String(cfg.ownerQQ)));
+      if (usesOwner ? !doOwner : !doChat) continue;
+      ctx.cancelActiveChatTurn?.(k, "manual_recovery");
+      abortChatInFlight(k);
+      activeChatRuns.delete(k);
+      abortedChats++;
+    }
     if (openAiMode) {
       const oai = getOpenAiClient?.();
       if (doOwner && doChat) {
         if (oai) {
-          try { oai.close(); } catch {}
           setOpenAiClient?.(null);
+          try { oai.close(); } catch {}
           actions.push("已中止全部在途 OpenAI 请求并重置客户端会话池");
         } else {
           actions.push("OpenAI 客户端本未初始化");
-        }
-      }
-      const abortedSet = new Set();
-      for (const k of [...activeChatRuns.keys(), ...chatQueues.keys()]) {
-        if (abortedSet.has(k)) continue;
-        const isPriv = String(k).startsWith("private:");
-        const isGrp = String(k).startsWith("group:");
-        if ((doOwner && isPriv) || (doChat && isGrp) || (doOwner && doChat)) {
-          abortedSet.add(k);
-          abortChatInFlight(k);
-          activeChatRuns.delete(k);
-          abortedChats++;
         }
       }
       if (!(doOwner && doChat)) {
@@ -637,36 +645,24 @@ export function createGatewayReports(ctx) {
     }
 
     if (doOwner) {
-      if (getOwnerAcpClient()) {
-        try { getOwnerAcpClient().close(); } catch {}
+      const owner = getOwnerAcpClient();
+      if (owner) {
         setOwnerAcpClient(null);
+        try { owner.close(); } catch {}
         actions.push("已释放主人 ACP(owner) 进程");
       } else {
         actions.push("主人 ACP(owner) 本未运行");
       }
-      for (const k of [...activeChatRuns.keys(), ...chatQueues.keys()]) {
-        if (String(k).startsWith("private:")) {
-          abortChatInFlight(k);
-          activeChatRuns.delete(k);
-          abortedChats++;
-        }
-      }
     }
 
     if (doChat) {
-      if (getChatAcpClient()) {
-        try { getChatAcpClient().close(); } catch {}
+      const chat = getChatAcpClient();
+      if (chat) {
         setChatAcpClient(null);
+        try { chat.close(); } catch {}
         actions.push("已释放群聊 ACP(chat) 进程");
       } else {
         actions.push("群聊 ACP(chat) 本未运行");
-      }
-      for (const k of [...activeChatRuns.keys(), ...chatQueues.keys()]) {
-        if (String(k).startsWith("group:")) {
-          abortChatInFlight(k);
-          activeChatRuns.delete(k);
-          abortedChats++;
-        }
       }
     }
 

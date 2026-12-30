@@ -1,13 +1,12 @@
-// Continuous live-imitation & bounded persona-card evolution:
-// 1. Turn-1 0-cost recent utterance samples from chat_log (sliding window <= 18).
-// 2. Periodic incremental delta notes in <dataDir>/mimic-style-delta.md (overwritten <= 350 chars).
-// 3. Plan B auto-evolution of ONLY the marked evolvable zones (FOCUS + 8-slot FEWSHOT) inside the active persona card,
-//    keeping DNA & iron language rules 100% locked, with automatic timestamped backups (keep 10) & one-click rollback.
-// 4. Active-presence chime-in yield when target QQ spoke recently.
+// Background jobs can propose changes only. Operator approval applies a
+// version-bound draft to the marked zones or the optional style note.
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { getDataDir } from "./config.mjs";
-import { getAppMeta, getDb, setAppMeta } from "./memory.mjs";
+import { getDataDir, loadConfig } from "./config.mjs";
+import { inSavepoint, rowsOf } from "./sqlite-helpers.mjs";
+import { collectMimicSources, fingerprint, mimicSourcesAllowed, readMimicSources, saveMimicSources } from "./mimic-privacy.mjs";
+import { getAppMeta, getDb, getForgetVersion, hasSensitiveSecret, isNoMemoryUser, setAppMeta } from "./memory.mjs";
 import { getUserPersonasDir, sanitizePersonaId } from "./personas.mjs";
 
 const AUTO_MIN_NEW_MSGS = 30;
@@ -25,30 +24,205 @@ const FOCUS_END = "<!-- EVOLVE:FOCUS:END -->";
 const FEWSHOT_START = "<!-- EVOLVE:FEWSHOT:START -->";
 const FEWSHOT_END = "<!-- EVOLVE:FEWSHOT:END -->";
 
-export function getMimicDeltaPath() {
-  return path.join(getDataDir(), "mimic-style-delta.md");
+function styleOwner(cfg) {
+  const persona = sanitizePersonaId(cfg.activePersona || "default");
+  const id = String(cfg.mimicUserQQ || "").replace(/\D/g, "") || "none";
+  const bot = String(cfg.botQQ || "").replace(/\D/g, "") || "local";
+  return `${bot}:${persona}:${id}`;
 }
 
-export function readMimicStyleDelta() {
+function atomicWrite(file, content) {
+  const tmp = file + "." + randomUUID() + ".tmp";
   try {
-    const p = getMimicDeltaPath();
-    if (!fs.existsSync(p)) return "";
-    return fs.readFileSync(p, "utf8").trim();
-  } catch {
-    return "";
+    fs.mkdirSync(path.dirname(file), { recursive:true });
+    fs.writeFileSync(tmp, content, "utf8");
+    fs.renameSync(tmp, file);
+  } finally {
+    if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
   }
 }
 
-export function writeMimicStyleDelta(text) {
-  const p = getMimicDeltaPath();
+export function getMimicDeltaPath(cfg = loadConfig()) {
+  return path.join(getDataDir(),"mimic", ...styleOwner(cfg).split(":"), "approved.md");
+}
+
+function approvedState(cfg) {
+  const db = getDb(), owner = styleOwner(cfg);
+  const empty = {text:"",refs:undefined,blocked:false};
+  const content = getAppMeta("mimic_approved:"+owner);
+  if (!content) return empty;
+  const refs = readMimicSources(db,owner,content);
+  if (!mimicSourcesAllowed(db,cfg,refs)) return {...empty,blocked:true};
+  const file = getMimicDeltaPath(cfg);
+  // A file alone never grants approval, even after opt-in or a restart.
+  if (!fs.existsSync(file) || fs.readFileSync(file,"utf8").trim()!==content) return empty;
+  return {text:content,refs,blocked:false};
+}
+
+export function readMimicStyleDelta(cfg = loadConfig()) {
+  return approvedState(cfg).text;
+}
+
+function metaJson(key, fallback = null) {
+  try { return JSON.parse(getAppMeta(key) || "null") ?? fallback; } catch { return fallback; }
+}
+
+const restricted = () => ({ok:false,ran:false,reason:"相关群或参与者已暂停记忆，原有笔记和候选已保留"});
+
+function saveDelta(text, cfg, backup, refs) {
   const clean = String(text || "").trim().slice(0, MAX_DELTA_CHARS * 2);
-  fs.mkdirSync(path.dirname(p), { recursive: true });
-  if (!clean) {
-    try { if (fs.existsSync(p)) fs.unlinkSync(p); } catch {}
-    return "";
+  const old = approvedState(cfg);
+  if (old.blocked || isNoMemoryUser(cfg.mimicUserQQ)) throw new Error(restricted().reason);
+  if (old.text===clean && refs===undefined) return clean;
+  const owner = styleOwner(cfg), key = "mimic_versions:"+owner;
+  if (backup && old.text!==clean) {
+    const version = old.refs ? {text:old.text,refs:old.refs} : old.text;
+    setAppMeta(key,JSON.stringify([...metaJson(key,[]),version].slice(-MAX_BACKUPS_PER_PERSONA)));
   }
-  fs.writeFileSync(p, `${clean}\n`, "utf8");
+  atomicWrite(getMimicDeltaPath(cfg), clean ? clean+"\n" : "");
+  setAppMeta("mimic_approved:"+owner,clean);
+  saveMimicSources(getDb(),owner,clean,refs===undefined ? old.refs : refs);
   return clean;
+}
+
+export function writeMimicStyleDelta(text, cfg = loadConfig(), {backup=true} = {}) {
+  return inSavepoint(getDb(),()=>saveDelta(text,cfg,backup));
+}
+
+export function rollbackMimicStyle(cfg = loadConfig()) {
+  const db = getDb();
+  return inSavepoint(db,()=>{
+    const key = "mimic_versions:" + styleOwner(cfg);
+    const versions = metaJson(key,[]);
+    if (!versions.length) return {ok:false,reason:"没有上一版动态笔记"};
+    const previous = versions.at(-1);
+    const text = typeof previous==="string" ? previous : previous?.text;
+    if (typeof text!=="string") return {ok:false,reason:"上一版动态笔记格式无效"};
+    const refs = previous.refs ?? null;
+    if (approvedState(cfg).blocked || isNoMemoryUser(cfg.mimicUserQQ)
+        || (text && !mimicSourcesAllowed(db,cfg,refs))) return restricted();
+    saveDelta(text,cfg,false,refs);
+    setAppMeta(key,JSON.stringify(versions.slice(0,-1)));
+    return {ok:true};
+  });
+}
+
+function pendingKey(cfg, kind) {
+  return `mimic_pending:${kind}:${styleOwner(cfg)}`;
+}
+
+// Source IDs stay inside SQLite, never in the panel response or prompt.
+function draftState(cfg, kind) {
+  const record = metaJson(pendingKey(cfg,kind));
+  if (!record) return {};
+  const {refs,...draft} = record;
+  if (!mimicSourcesAllowed(getDb(),cfg,refs)) return {blocked:true};
+  return {draft,refs:refs ?? null};
+}
+
+function pending(cfg, kind) {
+  return draftState(cfg,kind).draft || null;
+}
+
+function propose(cfg, kind, original, changes, version, sampleCount, refs, progress) {
+  const db = getDb();
+  return inSavepoint(db,()=>{
+    if (getForgetVersion() !== version || !mimicSourcesAllowed(db,cfg,refs)) {
+      return { ok:false, reason:"样本已变更，本次候选已丢弃" };
+    }
+    if (draftState(cfg,kind).blocked || (kind==="delta" && approvedState(cfg).blocked)) return restricted();
+    const payload = JSON.stringify(changes);
+    if (hasSensitiveSecret(payload) || /<!--|<mem:|<reply:|<sticker:|\[QQ_BRIDGE\]/i.test(payload)) {
+      return {ok:false,reason:"候选包含敏感信息或控制标记"};
+    }
+    const draft = { id:randomUUID(), kind, createdAt:Date.now(), sampleCount, base:fingerprint(original), ...changes };
+    setAppMeta(pendingKey(cfg,kind),JSON.stringify({...draft,refs}));
+    if (progress) {
+      setAppMeta(progress.cursorKey,String(progress.maxLogId));
+      setAppMeta((kind==="card" ? "mimic_card_last_evolve_at:" : "mimic_last_evolve_at:")+styleOwner(cfg),String(progress.now));
+    }
+    return {ok:true, pending:true, draft};
+  });
+}
+
+// One-time, on-device upgrade. An old automatic delta is never approved by
+// copying it to a new path. Keep the original file and offer one review.
+export function stageLegacyMimicNote(cfg = loadConfig()) {
+  return inSavepoint(getDb(),()=>stageIfUnseen(cfg));
+}
+
+function stageIfUnseen(cfg) {
+  const file = path.join(getDataDir(), "mimic-style-delta.md");
+  const key = "phone_legacy_mimic_v1";
+  if (getAppMeta(key) || !fs.lstatSync(file,{throwIfNoEntry:false})?.isFile()) return "absent-or-handled";
+  if (!cfg.mimicUserQQ || cfg.mimicStyleEnabled===false || isNoMemoryUser(cfg.mimicUserQQ)
+      || getAppMeta(pendingKey(cfg,"delta")) || getAppMeta("mimic_approved:"+styleOwner(cfg))
+      || !mimicSourcesAllowed(getDb(),cfg,null)) return "ineligible";
+  const note = fs.readFileSync(file,"utf8").trim();
+  if (!note || note.length>1600) return "invalid-length";
+  const result = propose(cfg,"delta","",{text:note},getForgetVersion(),0);
+  if (!result.ok) return "rejected";
+  setAppMeta(key,"1");
+  return "pending";
+}
+
+// Only the operator action passes a candidate ID. A stale panel cannot approve
+// a replacement candidate or overwrite a manual edit made during generation.
+export function reviewMimicCandidate(cfg, args) {
+  return inSavepoint(getDb(),()=>applyCandidate(cfg,args));
+}
+
+function applyCandidate(cfg, { kind, id, approve = false }) {
+  if (!["delta","card"].includes(kind)) return {ok:false,reason:"未知候选类型"};
+  const {draft,refs,blocked} = draftState(cfg,kind);
+  if (blocked || (kind==="delta" && approvedState(cfg).blocked)) return restricted();
+  if (!id || draft?.id !== id) return {ok:false,reason:"候选已变更，请刷新后重试"};
+  if (!approve) {
+    setAppMeta(pendingKey(cfg,kind),"");
+    return {ok:true,rejected:true};
+  }
+  const persona = sanitizePersonaId(cfg.activePersona || "default");
+  const file = getPersonaFilePath(persona);
+  const original = kind === "card" ? (fs.existsSync(file) ? fs.readFileSync(file,"utf8") : "") : readMimicStyleDelta(cfg);
+  if (fingerprint(original) !== draft.base) return {ok:false,reason:"原文已修改，请重新生成候选"};
+  let backup = "";
+  if (kind === "delta") {
+    saveDelta(draft.text,cfg,true,refs);
+  } else {
+    if (!hasEvolvableMarkers(original)) return {ok:false,reason:"人设缺少可编辑区块"};
+    let next = replaceMarkerBlock(original, FOCUS_START, FOCUS_END, draft.focus);
+    next = next && replaceMarkerBlock(next, FEWSHOT_START, FEWSHOT_END, draft.fewShots);
+    if (!next) return {ok:false,reason:"人设区块无效"};
+    backup = backupPersonaFile(persona);
+    if (!backup) return {ok:false,reason:"未能备份原卡"};
+    atomicWrite(file,next);
+  }
+  setAppMeta(pendingKey(cfg,kind),"");
+  return {ok:true,approved:true,backup};
+}
+
+function sampleRows(cfg, uid, {after=0,limit=180,latest=false,count=false,clean=false}={}) {
+  if (!uid || isNoMemoryUser(uid)) return count ? 0 : [];
+  const groups = (cfg.allowedGroups || []).map(id => "group:"+id);
+  if (!cfg.allowAllGroups && !groups.length) return count ? 0 : [];
+  const bot = String(cfg.botQQ || "");
+  const legacy = Object.keys(cfg.accounts || {}).every(id => id === bot) ? 1 : 0;
+  const where = cfg.allowAllGroups ? "chat_key LIKE 'group:%'" : `chat_key IN (${groups.map(()=>"?").join(",")})`;
+  const args = [uid, after, bot, legacy, ...(cfg.allowAllGroups ? [] : groups)];
+  const from = `FROM memory_chat_log WHERE sender_id=? AND id>? AND (bot_id=? OR (bot_id='' AND ?)) AND ${where}`;
+  if (count) return Number(getDb().prepare("SELECT COUNT(*) AS n " + from).get(...args).n);
+  const select = `SELECT id,chat_key,bot_id,text ${from} ORDER BY id ${latest ? "DESC" : "ASC"}`;
+  if (!clean) return getDb().prepare(select+" LIMIT ?").all(...args,limit);
+  // Apply the limit to usable samples. A long sequence of stickers or
+  // commands must not permanently trap the learning cursor.
+  const rows = [];
+  for (const row of rowsOf(getDb().prepare(select),...args)) {
+    const text = cleanUtterance(row.text);
+    if (!text || [...text].length < 2) continue;
+    rows.push({...row,text});
+    if (rows.length >= limit) break;
+  }
+  return rows;
 }
 
 function getPersonaFilePath(personaId) {
@@ -68,7 +242,7 @@ export function listPersonaBackups(personaId) {
   if (!fs.existsSync(dir)) return [];
   const prefix = `${cleanId}-`;
   const files = fs.readdirSync(dir)
-    .filter((f) => f.startsWith(prefix) && f.endsWith(".md"))
+    .filter(f => f.startsWith(prefix) && /^\d{8}-\d{6}(?:-\d{3}-[a-f0-9]+)?\.md$/.test(f.slice(prefix.length)))
     .map((filename) => {
       const full = path.join(dir, filename);
       const st = fs.statSync(full);
@@ -86,7 +260,7 @@ export function backupPersonaFile(personaId) {
   const d = new Date();
   const pad = (n) => String(n).padStart(2, "0");
   const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
-  const filename = `${cleanId}-${stamp}.md`;
+  const filename = `${cleanId}-${stamp}-${String(d.getMilliseconds()).padStart(3,"0")}-${randomUUID().slice(0,8)}.md`;
   const dstPath = path.join(dir, filename);
   fs.copyFileSync(srcPath, dstPath);
 
@@ -113,7 +287,16 @@ export function rollbackPersonaFile(personaId, targetFilename = "") {
   const srcBackup = path.join(getPersonaBackupDir(), chosen.filename);
   const dstPath = getPersonaFilePath(cleanId);
   const content = fs.readFileSync(srcBackup, "utf8");
-  fs.writeFileSync(dstPath, content, "utf8");
+  const live = fs.existsSync(dstPath) ? fs.readFileSync(dstPath, "utf8") : "";
+  if (!hasEvolvableMarkers(live) || !hasEvolvableMarkers(content)) {
+    return { ok:false,reason:"原卡或备份缺少活区标记，已保留当前人设" };
+  }
+  const focus = extractMarkerBlock(content,FOCUS_START,FOCUS_END);
+  const shots = extractMarkerBlock(content,FEWSHOT_START,FEWSHOT_END);
+  let restored = replaceMarkerBlock(live,FOCUS_START,FOCUS_END,focus);
+  restored = restored && replaceMarkerBlock(restored,FEWSHOT_START,FEWSHOT_END,shots);
+  if (!restored) return {ok:false,reason:"无法还原活区"};
+  atomicWrite(dstPath,restored);
   // Remove the restored backup so repeated rollback steps back through history cleanly
   try { fs.unlinkSync(srcBackup); } catch {}
   return { ok: true, restored: chosen.filename, remainingBackups: listPersonaBackups(cleanId).length };
@@ -121,7 +304,10 @@ export function rollbackPersonaFile(personaId, targetFilename = "") {
 
 function hasEvolvableMarkers(mdText) {
   const s = String(mdText || "");
-  return s.includes(FOCUS_START) && s.includes(FOCUS_END) && s.includes(FEWSHOT_START) && s.includes(FEWSHOT_END);
+  const tags = [FOCUS_START,FOCUS_END,FEWSHOT_START,FEWSHOT_END];
+  if (tags.some(t => s.split(t).length !== 2)) return false;
+  const [a,b,c,d] = tags.map(t=>s.indexOf(t));
+  return a<b && c<d && (b<c || d<a);
 }
 
 function extractMarkerBlock(mdText, startTag, endTag) {
@@ -145,19 +331,16 @@ function cleanUtterance(raw) {
     .replace(/https?:\/\/\S+/gi, " ")
     .replace(/\s+/g, " ")
     .trim();
-  if (!s || s.startsWith("/")) return "";
+  if (!s || s.startsWith("/") || hasSensitiveSecret(s)) return "";
   if (/^[\d\s.,!?;:'"()（）【】[\]~～\-_+=/?？。，！…]+$/.test(s)) return "";
   return s;
 }
 
-export function getRecentMimicSamples(userId, { limit = 18, minLen = 2, maxLen = 28 } = {}) {
+export function getRecentMimicSamples(userId, { limit = 18, minLen = 2, maxLen = 28, cfg = loadConfig() } = {}) {
   const uid = String(userId || "").trim();
   if (!uid) return [];
   try {
-    const db = getDb();
-    const rows = db
-      .prepare("SELECT text FROM chat_log WHERE sender_id = ? ORDER BY id DESC LIMIT 180")
-      .all(uid);
+    const rows = sampleRows(cfg,uid,{latest:true});
     const seen = new Set();
     const picked = [];
     for (const r of rows) {
@@ -185,7 +368,7 @@ export function isMimicTargetRecentlyActive(chatKey, cfg = {}, now = Date.now())
   try {
     const db = getDb();
     const row = db
-      .prepare("SELECT MAX(created_at) AS ts FROM chat_log WHERE chat_key = ? AND sender_id = ?")
+      .prepare("SELECT MAX(created_at) AS ts FROM memory_chat_log WHERE chat_key = ? AND sender_id = ?")
       .get(String(chatKey), uid);
     const ts = Number(row?.ts || 0);
     return ts > 0 && now - ts < yieldSec * 1000;
@@ -199,9 +382,9 @@ export function getMimicStatus(cfg = {}) {
   const personaId = sanitizePersonaId(cfg?.activePersona || "default");
   const enabled = cfg?.mimicStyleEnabled !== false && Boolean(uid);
   const yieldSeconds = Math.max(0, Math.min(600, Number(cfg?.mimicYieldSeconds ?? 60) || 0));
-  const deltaText = readMimicStyleDelta();
-  const updatedAt = Number(getAppMeta("mimic_last_evolve_at", "0")) || 0;
-  const cardUpdatedAt = Number(getAppMeta("mimic_card_last_evolve_at", "0")) || 0;
+  const deltaText = readMimicStyleDelta(cfg);
+  const updatedAt = Number(getAppMeta("mimic_last_evolve_at:"+styleOwner(cfg), "0")) || 0;
+  const cardUpdatedAt = Number(getAppMeta("mimic_card_last_evolve_at:"+styleOwner(cfg), "0")) || 0;
   const cardPath = getPersonaFilePath(personaId);
   const cardHasMarkers = fs.existsSync(cardPath) && hasEvolvableMarkers(fs.readFileSync(cardPath, "utf8"));
   const cardBackups = listPersonaBackups(personaId);
@@ -216,6 +399,9 @@ export function getMimicStatus(cfg = {}) {
     neededForAuto: AUTO_MIN_NEW_MSGS,
     updatedAt,
     deltaText,
+    pendingDelta:pending(cfg,"delta"),
+    pendingCard:pending(cfg,"card"),
+    deltaBackupsCount:metaJson("mimic_versions:"+styleOwner(cfg),[]).length,
     cardPersonaId: personaId,
     cardHasMarkers,
     cardPendingCount: 0,
@@ -226,23 +412,12 @@ export function getMimicStatus(cfg = {}) {
   };
   if (!uid) return base;
   try {
-    const db = getDb();
-    base.totalLogged = Number(
-      db.prepare("SELECT COUNT(*) AS c FROM chat_log WHERE sender_id = ?").get(uid)?.c || 0,
-    );
-    const lastId = Number(getAppMeta(`mimic_last_log_id_${uid}`, "0")) || 0;
-    const pendingRows = db
-      .prepare("SELECT text FROM chat_log WHERE sender_id = ? AND id > ? ORDER BY id DESC LIMIT 250")
-      .all(uid, lastId);
-    base.pendingCount = pendingRows.filter((r) => cleanUtterance(r.text).length >= 2).length;
-
-    const cardLastId = Number(getAppMeta(`mimic_card_last_log_id_${uid}`, "0")) || 0;
-    const cardPendingRows = db
-      .prepare("SELECT text FROM chat_log WHERE sender_id = ? AND id > ? ORDER BY id DESC LIMIT 400")
-      .all(uid, cardLastId);
-    base.cardPendingCount = cardPendingRows.filter((r) => cleanUtterance(r.text).length >= 2).length;
-
-    base.sampleCount = getRecentMimicSamples(uid, { limit: 18 }).length;
+    base.totalLogged = sampleRows(cfg,uid,{count:true});
+    const lastId = Number(getAppMeta("mimic_last_log_id_"+styleOwner(cfg))) || 0;
+    const cardLastId = Number(getAppMeta("mimic_card_last_log_id_"+styleOwner(cfg))) || 0;
+    base.pendingCount = sampleRows(cfg,uid,{after:lastId,limit:250,latest:true}).filter(r=>cleanUtterance(r.text).length>=2).length;
+    base.cardPendingCount = sampleRows(cfg,uid,{after:cardLastId,limit:400,latest:true}).filter(r=>cleanUtterance(r.text).length>=2).length;
+    base.sampleCount = getRecentMimicSamples(uid,{limit:18,cfg}).length;
     return base;
   } catch {
     return base;
@@ -273,34 +448,25 @@ export async function runMimicStyleEvolution(cfg = {}, { customSummarizeFn = nul
   }
 
   const now = Date.now();
-  const lastEvolveAt = Number(getAppMeta("mimic_last_evolve_at", "0")) || 0;
+  const lastEvolveAt = Number(getAppMeta("mimic_last_evolve_at:"+styleOwner(cfg), "0")) || 0;
   if (!force && lastEvolveAt > 0 && now - lastEvolveAt < AUTO_MIN_INTERVAL_MS) {
     return { ok: true, ran: false, reason: "cooldown" };
   }
 
-  const db = getDb();
-  const cursorKey = `mimic_last_log_id_${uid}`;
-  const lastId = Number(getAppMeta(cursorKey, "0")) || 0;
-  let rows = db
-    .prepare("SELECT id, text, created_at FROM chat_log WHERE sender_id = ? AND id > ? ORDER BY id ASC LIMIT 120")
-    .all(uid, lastId);
-
-  let valid = rows
-    .map((r) => ({ id: Number(r.id), text: cleanUtterance(r.text) }))
-    .filter((r) => r.text && [...r.text].length >= 2);
+  const version = getForgetVersion();
+  const previous = approvedState(cfg), waiting = draftState(cfg,"delta");
+  if (previous.blocked || waiting.blocked) return restricted();
+  if (!force && waiting.draft) return {ok:true, ran:false, reason:"已有候选待审核"};
+  const cursorKey = "mimic_last_log_id_"+styleOwner(cfg);
+  const lastId = Number(getAppMeta(cursorKey)) || 0;
+  let valid = sampleRows(cfg,uid,{after:lastId,limit:120,clean:true});
 
   if (!force && valid.length < AUTO_MIN_NEW_MSGS) {
     return { ok: true, ran: false, reason: "not_enough_new_msgs", pendingCount: valid.length, needed: AUTO_MIN_NEW_MSGS };
   }
 
   if (force && valid.length < MANUAL_MIN_MSGS) {
-    rows = db
-      .prepare("SELECT id, text, created_at FROM chat_log WHERE sender_id = ? ORDER BY id DESC LIMIT 80")
-      .all(uid)
-      .reverse();
-    valid = rows
-      .map((r) => ({ id: Number(r.id), text: cleanUtterance(r.text) }))
-      .filter((r) => r.text && [...r.text].length >= 2);
+    valid = sampleRows(cfg,uid,{limit:80,latest:true,clean:true}).reverse();
   }
 
   if (valid.length < MANUAL_MIN_MSGS) {
@@ -312,8 +478,13 @@ export async function runMimicStyleEvolution(cfg = {}, { customSummarizeFn = nul
     };
   }
 
-  const prevDelta = readMimicStyleDelta();
-  const sampleLines = valid.slice(-80).map((r) => `- ${r.text.slice(0, 80)}`).join("\n");
+  const prevDelta = previous.text, samples = valid.slice(-80);
+  const refs = collectMimicSources(getDb(),samples.map(r=>r.id),previous.refs);
+  if (getForgetVersion()!==version || !mimicSourcesAllowed(getDb(),cfg,refs)) return restricted();
+  // A previously reviewed note may outlive its original speech samples.
+  // Remember only the digests of the rollback window, not another copy.
+  if (prevDelta) refs.parents = [...(previous.refs?.parents || []),fingerprint(prevDelta)].slice(-MAX_BACKUPS_PER_PERSONA);
+  const sampleLines = samples.map((r) => `- ${r.text.slice(0, 80)}`).join("\n");
   const userPrompt = [
     `目标人物 QQ：${uid}`,
     prevDelta ? `【既有动态笔记】\n${prevDelta}` : "【既有动态笔记】\n（暂无）",
@@ -326,16 +497,15 @@ export async function runMimicStyleEvolution(cfg = {}, { customSummarizeFn = nul
   }
 
   const clipped = summary.length > MAX_DELTA_CHARS ? summary.slice(0, MAX_DELTA_CHARS).trim() : summary;
-  writeMimicStyleDelta(clipped);
-  const maxLogId = Math.max(lastId, ...rows.map((r) => Number(r.id) || 0));
-  setAppMeta(cursorKey, String(maxLogId));
-  setAppMeta("mimic_last_evolve_at", String(now));
-  log(`Mimic style evolution updated for ${uid}: processed=${valid.length}, deltaChars=${clipped.length}`);
+  const maxLogId = Math.max(lastId, ...valid.map((r) => Number(r.id) || 0));
+  const proposal = propose(cfg,"delta",prevDelta,{text:clipped},version,valid.length,refs,{cursorKey,maxLogId,now});
+  if (!proposal.ok) return { ...proposal,ran:false };
+  log(`Mimic style candidate prepared for ${uid}: processed=${valid.length}, deltaChars=${clipped.length}`);
   return {
     ok: true,
     ran: true,
     processed: valid.length,
-    deltaText: clipped,
+    ...proposal,
     updatedAt: now,
   };
 }
@@ -372,22 +542,20 @@ function sanitizeFewShotReply(raw) {
     .trim();
 }
 
-function collectRecentDialogSnippets(db, uid, afterId, limit = 180) {
-  const targetRows = afterId > 0
-    ? db.prepare("SELECT id, chat_key, text FROM chat_log WHERE sender_id = ? AND id > ? ORDER BY id ASC LIMIT ?").all(uid, afterId, limit)
-    : db.prepare("SELECT id, chat_key, text FROM chat_log WHERE sender_id = ? ORDER BY id DESC LIMIT ?").all(uid, limit).reverse();
-
+function collectRecentDialogSnippets(db, cfg, uid, afterId, limit = 180) {
+  const targetRows = sampleRows(cfg,uid,{after:afterId,limit,latest:!afterId,clean:true});
+  if (!afterId) targetRows.reverse();
   const valid = [];
-  const prevStmt = db.prepare("SELECT sender_name, text FROM chat_log WHERE chat_key = ? AND id < ? AND sender_id != ? ORDER BY id DESC LIMIT 1");
+  const prevStmt = db.prepare("SELECT id, text FROM memory_chat_log WHERE chat_key = ? AND bot_id=? AND id < ? AND sender_id != ? ORDER BY id DESC LIMIT 1");
   for (const r of targetRows) {
-    const clean = cleanUtterance(r.text);
-    if (!clean || [...clean].length < 2) continue;
-    let prevPrompt = "";
+    const clean = r.text;
+    let prevPrompt = "", prevId = 0;
     try {
-      const prev = prevStmt.get(r.chat_key, r.id, uid);
+      const prev = prevStmt.get(r.chat_key, r.bot_id, r.id, uid);
       if (prev?.text) prevPrompt = cleanUtterance(prev.text).slice(0, 45);
+      if (prevPrompt) prevId = Number(prev.id);
     } catch {}
-    valid.push({ id: Number(r.id), prevPrompt, text: clean.slice(0, 60) });
+    valid.push({ id: Number(r.id), prevId, prevPrompt, text: clean.slice(0, 60) });
   }
   return { rawRows: targetRows, valid };
 }
@@ -413,21 +581,25 @@ export async function runPersonaCardEvolution(cfg = {}, { customSummarizeFn = nu
   }
 
   const now = Date.now();
-  const lastAt = Number(getAppMeta("mimic_card_last_evolve_at", "0")) || 0;
+  const lastAt = Number(getAppMeta("mimic_card_last_evolve_at:"+styleOwner(cfg), "0")) || 0;
   if (!force && lastAt > 0 && now - lastAt < CARD_AUTO_MIN_INTERVAL_MS) {
     return { ok: true, ran: false, reason: "card_cooldown" };
   }
 
   const db = getDb();
-  const cursorKey = `mimic_card_last_log_id_${uid}`;
+  const waiting = draftState(cfg,"card");
+  if (waiting.blocked) return restricted();
+  if (!force && waiting.draft) return {ok:true, ran:false, reason:"已有候选待审核"};
+  const version = getForgetVersion();
+  const cursorKey = "mimic_card_last_log_id_"+styleOwner(cfg);
   const lastId = Number(getAppMeta(cursorKey, "0")) || 0;
 
-  let { rawRows, valid } = collectRecentDialogSnippets(db, uid, lastId, 240);
+  let { rawRows, valid } = collectRecentDialogSnippets(db, cfg, uid, lastId, 240);
   if (!force && valid.length < CARD_AUTO_MIN_NEW_MSGS) {
     return { ok: true, ran: false, reason: "not_enough_for_card", pendingCount: valid.length, needed: CARD_AUTO_MIN_NEW_MSGS };
   }
   if (force && valid.length < CARD_MANUAL_MIN_MSGS) {
-    ({ rawRows, valid } = collectRecentDialogSnippets(db, uid, 0, 150));
+    ({ rawRows, valid } = collectRecentDialogSnippets(db, cfg, uid, 0, 150));
   }
   if (valid.length < CARD_MANUAL_MIN_MSGS) {
     return {
@@ -440,7 +612,10 @@ export async function runPersonaCardEvolution(cfg = {}, { customSummarizeFn = nu
 
   const curFocus = extractMarkerBlock(origMd, FOCUS_START, FOCUS_END) || "";
   const curFewShot = extractMarkerBlock(origMd, FEWSHOT_START, FEWSHOT_END) || "";
-  const recentSnippetLines = valid.slice(-100).map((it) =>
+  const samples = valid.slice(-100);
+  const refs = collectMimicSources(db,samples.flatMap(r=>[r.id,r.prevId]));
+  if (getForgetVersion()!==version || !mimicSourcesAllowed(db,cfg,refs)) return restricted();
+  const recentSnippetLines = samples.map((it) =>
     it.prevPrompt ? `- 群友：${it.prevPrompt} -> 本尊：${it.text}` : `- 本尊：${it.text}`
   ).join("\n");
 
@@ -483,20 +658,16 @@ export async function runPersonaCardEvolution(cfg = {}, { customSummarizeFn = nu
     return { ok: false, ran: false, reason: "活区替换失败，已保护原卡" };
   }
 
-  // Mandatory backup before overwriting persona card
-  const backupName = backupPersonaFile(personaId);
-  fs.writeFileSync(cardPath, nextMd, "utf8");
-
   const maxLogId = Math.max(lastId, ...rawRows.map((r) => Number(r.id) || 0));
-  setAppMeta(cursorKey, String(maxLogId));
-  setAppMeta("mimic_card_last_evolve_at", String(now));
-  log(`Persona card (${personaId}) evolvable zones updated from ${uid}: processed=${valid.length}, backup=${backupName}`);
+  const proposal = propose(cfg,"card",origMd,{focus:nextFocus, fewShots:nextFewShotText},version,valid.length,refs,{cursorKey,maxLogId,now});
+  if (!proposal.ok) return {...proposal,ran:false};
+  log(`Persona card (${personaId}) candidate prepared from ${uid}: processed=${valid.length}`);
   return {
     ok: true,
     ran: true,
     personaId,
     processed: valid.length,
-    backup: backupName,
+    ...proposal,
     fewShotCount: cleanPairs.length,
     updatedAt: now,
   };

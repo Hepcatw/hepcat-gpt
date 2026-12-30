@@ -420,7 +420,7 @@ export class AcpClient {
         throw err;
       }
       this.log(`ACP session/set_model(${cleanModel}) failed: ${msg}`);
-      return { ok: false, effectiveModel: this.sessionModels.get(sessionId) || cleanModel, error: msg };
+      return { ok: false, effectiveModel: this.sessionModels.get(sessionId) || "", error: msg };
     }
   }
 
@@ -461,14 +461,17 @@ export class AcpClient {
     return sessionId;
   }
 
-  async prompt(sessionId, text, { timeoutMs = DEFAULT_TIMEOUT_MS, isAborted = null, model = "", images = [], videos = [], audios = [] } = {}) {
+  async prompt(sessionId, text, { timeoutMs = DEFAULT_TIMEOUT_MS, isAborted = null, isBackground = false, model = "", images = [], videos = [], audios = [] } = {}) {
     await this.ensureReady();
     let effectiveModel = this.sessionModels.get(sessionId) || model;
     let modelSwitchFailed = false;
     if (model) {
       const sw = await this.ensureSessionModel(sessionId, model);
-      effectiveModel = sw?.effectiveModel || model;
       modelSwitchFailed = sw?.ok === false;
+      effectiveModel = sw?.effectiveModel || (modelSwitchFailed ? "" : model);
+      if (modelSwitchFailed && isBackground) {
+        return { text: "", modelSwitchFailed: true, effectiveModel, requestSent: false, usage: null };
+      }
     }
     const startedAt = Date.now();
     const turn = {
@@ -519,7 +522,7 @@ export class AcpClient {
         // A turn that already streamed its answer only lags on the end-of-turn signal;
         // deliver that answer instead of dropping it.
         if (partial) {
-          return { text: partial, aborted: false, timedOut: false, alreadySentViaTool: false, usage: null, durationMs, effectiveModel, modelSwitchFailed };
+          return { text: partial, aborted: false, timedOut: false, truncated: true, alreadySentViaTool: false, usage: null, durationMs, effectiveModel, modelSwitchFailed };
         }
         return { text: "", aborted: false, timedOut: true, alreadySentViaTool: false, usage: null, durationMs, effectiveModel, modelSwitchFailed };
       }

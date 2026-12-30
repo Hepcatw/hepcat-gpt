@@ -11,6 +11,7 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { getDataDir, loadConfig } from "./config.mjs";
 import { getImageInfo } from "./onebot.mjs";
+import { oneBotMediaId, readStickerBytes } from "./media-source.mjs";
 import { parseFirstJsonObject } from "./json-extract.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -445,25 +446,10 @@ function trimLibrary(lib, maxItems) {
   return removed;
 }
 
-async function downloadBuffer(url) {
-  const cleanUrl = String(url || "").trim();
-  if (!cleanUrl) throw new Error("empty url");
-  if (cleanUrl.startsWith("file://")) {
-    const fp = new URL(cleanUrl).pathname;
-    return fs.readFileSync(fp);
-  }
-  if (!/^https?:\/\//i.test(cleanUrl) && fs.existsSync(cleanUrl)) {
-    return fs.readFileSync(cleanUrl);
-  }
-  const res = await fetch(cleanUrl, {
-    headers: { "User-Agent": "Mozilla/5.0" },
-    signal: AbortSignal.timeout(12000),
-  });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return Buffer.from(await res.arrayBuffer());
-}
+const MAX_MANUAL_STICKER_BYTES = 8 * 1024 * 1024;
 
 export async function addStickerFromBuffer(buf, { name = "", tags = [], summary = "", from = "manual", sourceChat = "", skipSizeCheck = false, log = () => {} } = {}) {
+  if (!Buffer.isBuffer(buf) || buf.length > MAX_MANUAL_STICKER_BYTES) return { ok: false, reason: "size_limit" };
   const { width, height, mime } = getImageDimensions(buf);
   if (!mime || !mime.startsWith("image/")) {
     return { ok: false, reason: "not_image" };
@@ -535,20 +521,20 @@ export async function stealStickerSegment(seg, { conn = null, sourceChat = "", i
 
   const d = seg?.data || {};
   let url = String(d.url || "").trim();
-  if (!url && d.file && conn) {
+  if (!url && oneBotMediaId(d.file) && conn) {
     try {
       const info = await getImageInfo(conn, d.file);
       url = String(info?.url || info?.file || "").trim();
     } catch {}
   }
-  if (!url && d.file && fs.existsSync(String(d.file))) {
+  if (!url && d.file && !oneBotMediaId(d.file)) {
     url = String(d.file);
   }
   if (!url) return { ok: false, reason: "no_url" };
 
   let buf;
   try {
-    buf = await downloadBuffer(url);
+    buf = await readStickerBytes(url, MAX_STICKER_BYTES);
   } catch (err) {
     return { ok: false, reason: `download_failed:${err?.message || err}` };
   }
@@ -570,7 +556,7 @@ export async function stealStickerSegment(seg, { conn = null, sourceChat = "", i
 
 // Manual steal from URL (used by /收图 command)
 export async function stealStickerFromUrl({ url, tags = "", note = "", sourceChat = "" }) {
-  const buf = await downloadBuffer(url);
+  const buf = await readStickerBytes(url, MAX_MANUAL_STICKER_BYTES);
   const tagArr = String(tags || "").split(/[,，、\s]+/).map((s) => s.trim()).filter(Boolean);
   const res = await addStickerFromBuffer(buf, {
     name: String(note || tagArr[0] || "").trim(),

@@ -5,8 +5,9 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import os from "node:os";
 
-const MEDIA_OUT_DIR = "/tmp/hepcat-gpt-media";
+const MEDIA_OUT_DIR = path.join(os.tmpdir(), "hepcat-gpt-media");
 const MEDIA_TTL_MS = 30 * 60 * 1000;
 const DEFAULT_IMAGE_MODEL = "gpt-image-2.6-sunburst";
 const FAST_IMAGE_MODEL = "gpt-image-2.6-flare";
@@ -126,8 +127,7 @@ function normalizeImageUsage(rawUsage, model) {
   const textIn = Math.max(0, Math.round(Number(rawUsage.input_tokens_details?.text_tokens ?? 0) || 0));
   const imageIn = Math.max(0, Math.round(Number(rawUsage.input_tokens_details?.image_tokens ?? 0) || 0));
   const rawIn = Math.max(0, Math.round(Number(rawUsage.input_tokens ?? 0) || (textIn + imageIn)));
-  // OpenAI gpt-image-* bills image input at $8/1M vs text input $5/1M (1.6x).
-  // Weight image input tokens so estimateUsageCostUsd using $5/1M text input matches exact USD cost.
+  // Preserve the existing price estimate separately from the actual API count.
   const weightedInput = imageIn > 0
     ? Math.round(Math.max(0, rawIn - imageIn) + imageIn * 1.6)
     : rawIn;
@@ -136,7 +136,8 @@ function normalizeImageUsage(rawUsage, model) {
   return {
     model,
     source: "image_gen",
-    inputTokens: weightedInput,
+    inputTokens: rawIn,
+    costInputTokens: weightedInput,
     cachedReadTokens: 0,
     cachedWriteTokens: 0,
     outputTokens,

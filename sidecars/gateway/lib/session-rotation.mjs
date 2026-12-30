@@ -1,4 +1,25 @@
-// KV-cache-TTL-aware session rotation policy for group, owner casual private, and owner work chats.
+// Ordinary Responses chats use one expiry boundary. Other backends and work
+// sessions keep their own limits.
+import { RESPONSE_IDLE_MS } from "../../../shared/conversation-context.mjs";
+
+export function responseIdleReason(chatKey) {
+  if (/^group:\d{5,15}$/.test(chatKey)) return "group_idle_30m";
+  if (/^private:\d{5,15}$/.test(chatKey)) return "private_idle_30m";
+  return "";
+}
+
+// A wakeup already received before the deadline wins over the debounce timer.
+// An unrelated unmentioned message in a group must not keep the session alive.
+export function idleAtWake(chatKey, activeAt, items, now = Date.now(),
+  isWake = m => m.mentionedSelf || m.repliedToBot) {
+  if (!activeAt) return 0;
+  const batch = items || [];
+  const wakes = chatKey.startsWith("group:") ? batch.filter(isWake) : [];
+  const at = (wakes.length ? wakes : batch).reduce((first, m) => {
+    return m.receivedAt > 0 ? Math.min(first, m.receivedAt) : first;
+  }, now);
+  return Math.max(0, at - activeAt);
+}
 
 // Owner casual private chat (non-work)
 export const PRIVATE_SOFT_MAX_TURNS = 80;
@@ -33,6 +54,7 @@ export function evaluateSessionRotation({
   lastCtxTokens,
   personaChanged,
   useAcp,
+  useOpenAi = false,
   cfg,
 }) {
   if (!existing?.conversationId) return { shouldRotate: true, reason: "no_session" };
@@ -42,6 +64,10 @@ export function evaluateSessionRotation({
   const turns = Number(existing.turnCount) || 0;
   const ctx = Number(lastCtxTokens) || 0;
   const idle = Number(idleMs) || 0;
+  if (useOpenAi && idle >= RESPONSE_IDLE_MS) {
+    const reason = responseIdleReason(chatKey);
+    if (reason) return { shouldRotate: true, reason };
+  }
 
   if (isOwnerPrivate) {
     const isWorkMode = String(chatKey || "").endsWith(":work");

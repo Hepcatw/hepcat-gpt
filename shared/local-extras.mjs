@@ -165,6 +165,10 @@ export async function classifyThinkingTier(
   }
 
   // 1. Explicit hard-tech / coding / debugging fast-path (0ms, 0 token)
+  const wasHigh = prevTier === "high" || prevTier === "xhigh";
+  if (prevTier === "xhigh" && CONTINUATION_HINT_RE.test(cleanUser)) {
+    return { tier: prevTier, source: "rule:high_continuation", reason: "continue_xhigh_task", elapsedMs: Date.now() - startedAt };
+  }
   const cleanUserNoUrls = cleanUser.replace(/https?:\/\/\S+/gi, " ");
   const cleanQuotedNoUrls = cleanQuoted.replace(/https?:\/\/\S+/gi, " ");
   if (HARD_TECH_FILE_RE.test(cleanUserNoUrls) || HARD_TECH_ACTION_RE.test(cleanUser)) {
@@ -175,7 +179,7 @@ export async function classifyThinkingTier(
   }
 
   // 2. Strict low fast-path (0ms, 0 token): only when NOT in work mode, NOT right after high, and no quoted text
-  const safeForFastLow = !isWorkMode && prevTier !== "high" && !cleanQuoted;
+  const safeForFastLow = !isWorkMode && !wasHigh && !cleanQuoted;
   if (safeForFastLow) {
     if (!cleanUser && hasImages) {
       return { tier: "low", source: "rule:image_only", reason: "image_only_casual", elapsedMs: Date.now() - startedAt };
@@ -193,11 +197,11 @@ export async function classifyThinkingTier(
   if (prevTier === "high" && CONTINUATION_HINT_RE.test(cleanUser)) {
     return { tier: "high", source: "rule:high_continuation", reason: "continue_high_task", elapsedMs: Date.now() - startedAt };
   }
-  const defaultTier = prevTier === "high" || isWorkMode ? "medium" : fallbackTier;
+  const defaultTier = wasHigh || isWorkMode ? "medium" : fallbackTier;
   return {
     tier: defaultTier,
     source: "rule:default",
-    reason: isWorkMode ? "work_default" : (prevTier === "high" ? "post_high_medium" : "chat_default"),
+    reason: isWorkMode ? "work_default" : (wasHigh ? "post_high_medium" : "chat_default"),
     elapsedMs: Date.now() - startedAt,
   };
 }

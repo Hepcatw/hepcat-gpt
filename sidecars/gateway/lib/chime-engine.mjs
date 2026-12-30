@@ -504,7 +504,14 @@ export function createGroupChimeEngine({
     if (freshItems.length === 0) return { allow: false, reason: "pre_bot_reply_batch" };
 
     const policy = resolveGroupFollowUpPolicy(groupId, cfg);
-    const fromAddressedSpeaker = freshItems.some((m) => s?.lastAddressedUsers?.has(String(m.senderId || "").trim()));
+    const addressed = (m) => s?.lastAddressedUsers?.has(String(m.senderId || "").trim());
+    // Apply the speaker rule before direct cues and the no-reference fast
+    // path. An earlier message from the addressee must not unlock a later
+    // message from someone else in the same debounce batch.
+    if (policy.sameSpeakerOnly && !addressed(freshItems.at(-1))) {
+      return { allow: false, reason: "same_speaker_only" };
+    }
+    const fromAddressedSpeaker = freshItems.some(addressed);
     const sinceBotSpokeMs = s?.lastBotSpokeAt ? (nowFn() - s.lastBotSpokeAt) : Infinity;
     const isFastSameSpeaker = Boolean(fromAddressedSpeaker && sinceBotSpokeMs <= policy.sameSpeakerFastMs);
 
@@ -534,6 +541,7 @@ export function createGroupChimeEngine({
   async function evaluateFollowUpSemantic(groupId, items, cfg = {}) {
     const syncEval = evaluateFollowUp(groupId, items, cfg);
     if (!syncEval.allow) return syncEval;
+    if (syncEval.policy?.sameSpeakerOnly) return { allow: true, reason: "same_speaker_only" };
 
     const s = groupState.get(String(groupId || ""));
     if (!s || !s.lastBotReplyText) return { allow: true, reason: "ok_no_ref" };
@@ -552,11 +560,7 @@ export function createGroupChimeEngine({
     if (cueText && (FOLLOW_UP_DIRECT_CUE_RE.test(cueText) || (botName && cueText.includes(botName)) || matchesBotWakeName(cueText, cfg))) {
       return { allow: true, reason: "direct_cue" };
     }
-    if (policy.sameSpeakerOnly) {
-      return { allow: false, reason: "same_speaker_only" };
-    }
-
-    // Different speaker without direct cue -> verify semantic continuity via local 0-token ONNX
+    // Verify semantic continuity when neither a fast reply nor a cue matched.
     if (typeof embedTextFn !== "function") return { allow: true, reason: "no_embedder" };
     try {
       if (!s.lastBotReplyVec) {

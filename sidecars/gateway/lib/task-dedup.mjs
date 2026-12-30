@@ -31,12 +31,33 @@ export function normalizeTaskText(text) {
     .toLowerCase();
 }
 
-export function computeTaskFingerprint(text, { hasMedia = false, isPoke = false } = {}) {
+export function computeTaskFingerprint(text, { hasMedia = false, isPoke = false, items = [], quotedText = "" } = {}) {
   if (hasMedia || isPoke) return "";
   const norm = normalizeTaskText(text);
   // Short conversational turns ("好", "继续", "下一步", "重试") must never be deduplicated.
   if (norm.length < DEDUP_MIN_CHARS) return "";
-  return crypto.createHash("sha256").update(norm).digest("hex").slice(0, 16);
+  // The current message ID changes on retry. Only include the targets it
+  // references, plus their text if available, in the task identity.
+  const refs = items.map(item => [String(item.replyToId || ""), (item.forwardIds || []).map(String)]);
+  const input = quotedText || refs.some(([id, forwards]) => id || forwards.length)
+    ? JSON.stringify([norm, refs, quotedText]) : norm;
+  return crypto.createHash("sha256").update(input).digest("hex").slice(0, 16);
+}
+
+export function pendingTierRank(lock, once, fallback, now = Date.now()) {
+  // Peek without consuming the hint. The router consumes it after admission.
+  return getTierRank(lock?.tier || (once?.expiresAt >= now && once.tier) || fallback);
+}
+
+export function claimGroupDispatch(active, groupId, ambient) {
+  const count = active.get(groupId) || 0;
+  if (ambient && count) return null;
+  active.set(groupId, count + 1);
+  return () => {
+    const left = active.get(groupId) - 1;
+    if (left > 0) active.set(groupId, left);
+    else active.delete(groupId);
+  };
 }
 
 /**

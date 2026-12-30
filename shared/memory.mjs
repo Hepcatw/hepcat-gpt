@@ -31,7 +31,7 @@ import {
   buildCrossSessionBackdrop,
   clampAffinity,
   hasSensitiveSecret,
-  hasTokenOverlap,
+  strongRecallOverlap,
   isBirthdayToday,
   looksLikeRuleMemory,
   simpleAliasRequest,
@@ -2063,7 +2063,7 @@ function touchMemoriesLocked(ids = [], { incomingText = "", assocHits = [], sema
     if (!row || !isCurrentFact(row,now)) continue;
     touched++;
     const relevant = row.status !== "joke" && (semantic.has(id)
-      || (incoming && hasTokenOverlap(incoming, stripLeadingMemoryTs(row.content))));
+      || (incoming && strongRecallOverlap(incoming, stripLeadingMemoryTs(row.content), row.subject)));
     if (!relevant) {
       shown.run(now,id);
       continue;

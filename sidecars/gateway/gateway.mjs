@@ -58,7 +58,7 @@ import {
   sendPrivateMsg,
   setMsgEmojiLike,
 } from "../../shared/onebot.mjs";
-import { sendFormattedQQMessage, stripInlineMemoryTags } from "../../shared/outbound.mjs";
+import { checkTargetAllowed, sendFormattedQQMessage, stripInlineMemoryTags } from "../../shared/outbound.mjs";
 import { createAffinityEvidence, quoteAuthorRows, sentAddresses } from "./lib/affinity-evidence.mjs";
 import { memoryScopeAllowed, memoryUserAllowed, memoryExcludedIds, mixedProfileEvidence } from "../../shared/memory-access.mjs";
 import { stripAffinityTags, normalizeAffinity } from "../../shared/memory-v2-helpers.mjs";
@@ -1859,12 +1859,21 @@ async function dispatchToAntigravity(chatKey, buildPromptFn, relayTarget = null,
     const generatedVoices = Array.isArray(reply?.generatedVoices) ? reply.generatedVoices : [];
     const hasGeneratedMedia = generatedImages.length > 0 || generatedVoices.length > 0;
 
+    // Revalidate each direct OneBot action, including reactions without a text bubble.
+    const liveDeliveryConfig = () => {
+      if (cfg.paused || cfg.dryRun) return null;
+      const live = loadConfig();
+      if (live.paused || live.dryRun || live.botQQ !== cfg.botQQ) return null;
+      return checkTargetAllowed(live, relayTarget.targetType, relayTarget.targetId).ok ? live : null;
+    };
     const deliverGeneratedMedia = async ({ withReplyAnchor = false } = {}) => {
       if (!hasGeneratedMedia || cfg.dryRun) return { sentMediaCount: 0, mediaMsgIds: [] };
-      const conn = resolveOneBotConnection(cfg);
       const sentIds = [];
       let sentMediaCount = 0;
       const sendSegments = async (segs) => {
+        const live = liveDeliveryConfig();
+        if (!live) throw new Error("Media delivery disabled");
+        const conn = resolveOneBotConnection(live);
         if (relayTarget.targetType === "group") {
           return await sendGroupMsg(conn, String(relayTarget.targetId), segs);
         }
@@ -1941,8 +1950,10 @@ async function dispatchToAntigravity(chatKey, buildPromptFn, relayTarget = null,
         const now = Date.now();
         const lastAt = groupNoReplyStickerAt.get(gid) || 0;
         if (gid && now - lastAt >= NO_REPLY_STICKER_COOLDOWN_MS) {
+          const live = liveDeliveryConfig();
+          if (!live) return { replied: false };
           groupNoReplyStickerAt.set(gid, now);
-          const conn = resolveOneBotConnection(cfg);
+          const conn = resolveOneBotConnection(live);
           const stickerUri = pathToFileURL(NO_REPLY_STICKER_PATH).href;
           sendGroupMsg(conn, gid, buildImageSegment(stickerUri)).then(() => {
             log(`Sent NO_REPLY eat-melon sticker to group:${gid}`);
@@ -2009,7 +2020,6 @@ async function dispatchToAntigravity(chatKey, buildPromptFn, relayTarget = null,
     if (reactMatches.length > 0) {
       strippedReply = strippedReply.replace(/(?<!`)<react:[^>]+>(?!`)/gi, "").trim();
       if (relayTarget.targetType === "group") {
-        const conn = resolveOneBotConnection(cfg);
         const fallbackMsgId = relayTarget.replyToMessageId
           || relayTarget.batchItems?.[relayTarget.batchItems.length - 1]?.messageId
           || "";
@@ -2025,14 +2035,16 @@ async function dispatchToAntigravity(chatKey, buildPromptFn, relayTarget = null,
           }
           const emojiId = resolveReactionEmojiId(rawEmoji);
           if (targetMsgId && emojiId) {
-            await setMsgEmojiLike(conn, { messageId: targetMsgId, emojiId, set: true })
+            const live = liveDeliveryConfig();
+            if (!live) break;
+            await setMsgEmojiLike(resolveOneBotConnection(live), { messageId: targetMsgId, emojiId, set: true })
               .then(() => { reactionSent=true; recordDeliveredEvidence(); log(`Reacted to msg ${targetMsgId} with emoji ${emojiId}`); })
               .catch((err) => log(`Failed to react msg ${targetMsgId}:`, err?.message || String(err)));
           }
         }
       }
-      if (!strippedReply) {
-        return { replied: reactionSent, messageIds: [] };
+      if (!strippedReply && !hasGeneratedMedia) {
+        return { replied: reactionSent, reactedOnly: reactionSent, messageIds: [] };
       }
     }
     const visibleAfterSilentTags = stripInlineMemoryTags(stripAffinityTags(strippedReply)).cleaned.trim();
@@ -2057,9 +2069,9 @@ async function dispatchToAntigravity(chatKey, buildPromptFn, relayTarget = null,
       if (hasGeneratedMedia) {
         const { sentMediaCount, mediaMsgIds } = await deliverGeneratedMedia({ withReplyAnchor: true });
         if (sentMediaCount > 0) recordDeliveredEvidence();
-        return { replied: hadReactAction || sentMediaCount > 0, messageIds: mediaMsgIds };
+        return { replied: hadReactAction || sentMediaCount > 0, reactedOnly: hadReactAction && !sentMediaCount, messageIds: mediaMsgIds };
       }
-      return { replied: hadReactAction, messageIds: [] };
+      return { replied: hadReactAction, reactedOnly: hadReactAction, messageIds: [] };
     }
     const uncachedIn = (Number(reply?.usage?.inputTokens) || 0) + (Number(reply?.usage?.cachedWriteTokens) || 0);
     const bigCtxHintNeeded = isOwnerPrivate && uncachedIn >= PRIVATE_FAT_CTX_TOKENS
@@ -2099,14 +2111,12 @@ async function dispatchToAntigravity(chatKey, buildPromptFn, relayTarget = null,
         isOwner: !isRestricted,
         preserveStickers: Boolean(relayTarget?.preserveStickers),
       });
-      if (res?.ok && !res.dryRun && (res?.sentCount || 0) > 0) {
+      const sentAny = Boolean(res?.ok && !res.dryRun && (res.sentCount || 0) > 0);
+      const deliveredText = sentAny ? res.deliveredText ?? "" : "";
+      if (sentAny) {
         recordDeliveredEvidence();
         try {
-          const logCleanText = res.filteredGroupText ?? stripInlineMemoryTags(stripAffinityTags(cleanReply)).cleaned
-            .replace(/<sticker:[^>]+>/gi, "")
-            .replace(/<reply:[^>]+>/gi, "")
-            .replace(/\|\|\|/g, " ")
-            .trim();
+          const logCleanText = deliveredText;
           const sentMsgId = res?.messageIds?.[0] || "";
           const addressed = sent && affinityEvidence.outgoing(chatKey, cfg, relayTarget, sent, logCleanText);
           const insertedId = appendChatLog({
@@ -2154,11 +2164,14 @@ async function dispatchToAntigravity(chatKey, buildPromptFn, relayTarget = null,
       return {
         replied: Boolean((res?.ok && (res?.sentCount || 0) > 0) || hadReactAction || mediaDelivery.sentMediaCount > 0),
         messageIds: [...(Array.isArray(res?.messageIds) ? res.messageIds : []), ...mediaDelivery.mediaMsgIds],
-        replyText: cleanReply,
+        reactedOnly: hadReactAction && !sentAny && !mediaDelivery.sentMediaCount,
+        ...(res?.partial && { partial: true, error: res.error }),
+        ...(res?.reason && { reason: res.reason }),
+        replyText: deliveredText,
       };
     } catch (err) {
       log(`Direct relay failed for ${chatKey}:`, err?.message || String(err));
-      return { replied: false };
+      return { replied: hadReactAction, reactedOnly: hadReactAction, messageIds: [], replyText: "" };
     }
     } catch (dispatchErr) {
       if (!isTurnAborted()) {

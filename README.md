@@ -2,38 +2,51 @@
   <img src="./assets/logo.png" alt="Hepcat GPT" width="140" />
 </p>
 
-# Hepcat GPT v2.0
+# Hepcat GPT v2.1.0
 
 **Hepcat GPT** 是基于 **OpenAI Responses API** 驱动的独立 QQ 机器人网关，作为 **[Hepcat Bot](https://github.com/Hepcatw/hepcat-bot)** 的 OpenAI 原生姊妹版本，配合 OneBot v11 协议端（SnowLuma / NapCat 等）即可收发消息。同时支持 **电脑端（Windows / macOS / Linux）** 与 **手机端（Android Root Debian chroot / Termux proot）**，内置响应式 Web 控制台（`127.0.0.1:8092`）。
 
-> [!TIP]
-> **v2.0.0 重大升级**：全面对齐 Hepcat Bot v2.0 架构——三层记忆架构 + 客观事实人物 Wiki（4 人合批编译）、好感度前台彻底解耦与防刷防污染、分群精细插话/追问控流与结束语拦截、自主偷表情包 + Vision 自动打标引擎、风格模仿（Mimic）、以及 `enqueueChat` / `unhandledRejection` 网关防崩加固。
+[下载 v2.1.0](https://github.com/Hepcatw/hepcat-gpt/releases/tag/v2.1.0) · [更新日志](./CHANGELOG.md) · [升级与回退](#升级与回退)
 
-## 核心特性
+## Responses 会话与费用
 
-- **原生 OpenAI Responses API 客户端 & 精准费用计量**：
-  - 通过 [shared/openai-client.mjs](./shared/openai-client.mjs) 与 [shared/openai-pricing.mjs](./shared/openai-pricing.mjs) 原生对接 OpenAI Responses API（兼容自定义 Base URL / 中转站），支持流式工具调用、Web Search、推理深度（reasoning effort）动态路由、Token / Cached Input / USD 实时费用统计与预算监控。
-  - 通过 [shared/openai-media-tools.mjs](./shared/openai-media-tools.mjs) 支持图片、语音、视频等多模态媒体解析。
-- **三层记忆架构、4 人合批客观人物 Wiki 与解耦好感系统**：
-  - **Layer-1 只追加原始账本**：白名单群聊 `chat_log` 长期留存，支持随时溯源与游标快进防积压（`fastForwardStaleDistillCursor`）。
-  - **Layer-2 客观事实人物 Wiki 页**：[shared/memory-distiller.mjs](./shared/memory-distiller.mjs) 后台自动将活跃群友的碎片记忆综合为 90~200 字干净客观画像，支持 **4 人合批编译（`WIKI_BATCH_SIZE = 4`）**，节省约 75% 冷启开销；失败自动降级单人编译。
-  - **Layer-3 精准召回 & 解耦好感度**：JS BM25 + 本地 CPU ONNX 语义向量 RRF 融合检索；好感度彻底退出前台 Prompt，仅由后台蒸馏器按冷却/上限或主人 `/好感` 指令调整。
-- **自主偷表情包 & Vision 自动打标引擎（[shared/stickers.mjs](./shared/stickers.mjs)）**：
-  - 零内置固定猫娘表情，100% 从真实聊天中自主收集高复用表情包，支持 MD5 去重、LRU 淘汰、Vision 自动生成语义描述/情绪分类/标签，回复时按语义自动挑选最贴合的表情。
-- **风格模仿引擎（[shared/mimic.mjs](./shared/mimic.mjs)）**：
-  - 支持在指定群聊学习目标说话风格并自动在目标活跃时智能避让，不抢戏、不露馅。
-- **0-Token 本地群聊插话与追问控流（[sidecars/gateway/lib/chime-engine.mjs](./sidecars/gateway/lib/chime-engine.mjs)）**：
-  - 支持**分群独立覆盖参数**（`probability`、`cooldownMin`、`maxPerHour`、`requireInterestOrOwner`、`chimeKeywordsOverride`、`coldSessionIdleMin`、`followUpMaxReplies`、`followUpWindowMs`、`followUpSameSpeakerFastMs`、`followUpSemanticMinSim`、`followUpSameSpeakerOnly`）。
-  - 内置寒暄结束语拦截（`FOLLOW_UP_DEAD_END_RE`）、其他 Bot 名字/菜单签名 0-token 自动识别防互刷、冷会话低信号门控与本机 ONNX 余温语义相关性判断。
-  - 结合共享 ML 守护进程（[shared/ml-daemon.mjs](./shared/ml-daemon.mjs)）与智能防抖（[shared/smart-debounce.mjs](./shared/smart-debounce.mjs)），自动识别用户“话还没说完”并动态延长防抖窗口。
-- **网关稳定性加固**：
-  - 修复 `enqueueChat` 派生 `finally` Promise 导致的 `unhandledRejection` 崩溃风险，并内置全局 `unhandledRejection` 日志兜底；支持本地 Unix Socket IPC 与 `/restart-after-turn` 本轮回复后无感优雅重启。
-- **Web 控制面板（`http://127.0.0.1:8092`）**：
-  - 通过 [app/web-panel.mjs](./app/web-panel.mjs) + [app/panel.html](./app/panel.html) 提供移动端自适应管理后台，支持运行总览、Token & 费用统计、群聊权限、人设卡片、偷表情库管理、长期记忆与群友档案编辑。
+- 网关直接调用 [OpenAI Responses API](./shared/openai-client.mjs)，支持自定义 Base URL、推理强度、工具调用、图片和语音处理。使用兼容服务时，先确认它支持所需的接口和工具。
+- [空闲轮换](./sidecars/gateway/lib/idle-rotation.mjs) 以最后一次有效对话为基准。空闲 30 分钟后结束旧会话，下次收到有效消息再创建新会话。网关重启后无法核实的旧消息留给后台整理。
+- 面板分别统计输入、缓存输入和输出 Token。费用依据用量与配置价格估算，实际账单以服务商为准。
+
+## 群聊与模仿本尊
+
+在控制面板分群设置插话关键词、概率、冷却和追问上限。可选的本地向量服务用于语义检索与判断是否继续接话。表情包收集与视觉打标按配置运行。
+
+启用[模仿本尊](./shared/mimic.mjs)前，请取得当事人同意，指定学习对象和允许使用的群。目标活跃时可避让。普通群聊无需开启模仿。
+
+## 记忆如何更新
+
+例如，群友把周六的约定改到周日。聊天记录保留变更经过，后台从记录提取事实，回答时优先使用仍然有效的约定。发现 Wiki 写错时，在面板打开人物卡，跳转到来源记忆修正，后续编译会重新检查证据。
+
+| 操作 | 对记忆的影响 |
+| --- | --- |
+| 群里提到某人 | 先识别身份，再按需加载允许展示的详细 Wiki |
+| 拉黑用户或群移出白名单 | 历史保留，相关内容暂停召回、后台整理及跨群引用。恢复权限后重新核验 |
+| 私聊去重 | 隐藏的重复记忆不计入本次展示或续期 |
+| 开启好感度 | 后台评估有明确对象的互动，普通聊天不注入分数，也不为单句额外调用模型算分 |
+
+已取消每日自动结晶，原有记忆继续保留。展示冷却和有效命中续期分别记录。可选的旧记忆压缩与会话轮换独立运行。
+
+空闲时间控制本地会话生命周期，无法保证服务端缓存命中。后台整理和 Wiki 编译可能产生额外模型用量。
+
+## 升级与回退
+
+1. 先记录当前版本和实际使用的 `HEPCAT_DATA_DIR`。停止网关、面板及其他写入该目录的进程，完整备份数据目录和本地启动配置。
+2. 在新目录解压 v2.1.0 源码，或在干净的 Git 工作区运行 `git fetch --tags` 和 `git switch --detach v2.1.0`。保留原来的数据目录、模型路径及端口设置。
+3. 用原配置启动网关和面板，等待 SQLite 自动迁移完成。核对账号、群白名单、人物档案和历史记录，确认只有一个网关连接该账号。
+4. 如需回退，先停服并另存升级后数据，再配套恢复旧代码与升级前备份。备份之后的新消息需要另行保留。
 
 ## 环境要求
 
-- **Node.js `>= 22.5`**（使用内置 `node:sqlite`，核心网关零额外 `npm install` 依赖）
+建议使用已验证的 Node.js 22.20.0。面板默认绑定本机回环地址，请勿直接暴露到公网。
+
+- **Node.js `>= 22.13`**（使用内置 `node:sqlite`，核心网关零额外 `npm install` 依赖）
 - **OpenAI API Key**（或兼容 OpenAI Responses API 的中转地址与密钥）
 - 兼容 **OneBot v11** 的 QQ 协议端（SnowLuma / NapCat 等）
 - *（可选）* `ffmpeg` / `ffprobe`：用于视频与图片预处理
@@ -42,14 +55,14 @@
 ## 快速启动
 
 ```bash
-git clone https://github.com/Hepcatw/hepcat-gpt.git
+git clone --branch v2.1.0 https://github.com/Hepcatw/hepcat-gpt.git
 cd hepcat-gpt
 
-# 1. 启动网关（后台运行可配合 nohup / setsid / systemd）
+# 在同一终端启动网关和面板，网关在后台运行
 HEPCAT_BACKEND=openai \
 HEPCAT_DATA_DIR="$HOME/.hepcat-gpt/data" \
 HEPCAT_IPC_SOCK="/tmp/hepcat-gpt-ipc.sock" \
-node --disable-warning=ExperimentalWarning ./sidecars/gateway/gateway.mjs
+node --disable-warning=ExperimentalWarning ./sidecars/gateway/gateway.mjs &
 
 # 2. 启动 Web 控制面板（默认监听 http://127.0.0.1:8092）
 HEPCAT_BACKEND=openai \
@@ -59,7 +72,7 @@ HEPCAT_WEB_PORT=8092 \
 node ./app/web-panel.mjs
 ```
 
-启动后打开 `http://127.0.0.1:8092`，填入你的 **OneBot HTTP / WS 地址**、**主人 QQ**、**OpenAI Base URL & API Key** 以及白名单群号即可开始聊天。
+启动后打开 `http://127.0.0.1:8092`，填入你的 **OneBot HTTP / WS 地址**、**主人 QQ**、**OpenAI Base URL & API Key** 以及白名单群号。首次启动默认试运行，确认日志与账号无误后关闭 Dry Run 才会实际发送。双实例请分开设置数据目录、IPC 地址和面板端口。
 
 ## 相关项目
 

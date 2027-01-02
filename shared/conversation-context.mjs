@@ -1,8 +1,31 @@
 // The chat ledger is the only copy of the dialogue. Store small, versioned
 // extracts separately so rotating a Responses session never resets the story.
-import { inSavepoint, rowsOf } from "./sqlite-helpers.mjs";
-import { memoryScopeAllowed, memoryUserAllowed } from "./memory-access.mjs";
-import { hasSensitiveSecret, looksLikeRuleMemory, stripLeadingMemoryTs } from "./memory-v2-helpers.mjs";
+import { inSavepoint, readStatement } from "./sqlite-helpers.mjs";
+import { memoryScopeAllowed } from "./memory-access.mjs";
+
+export const RESPONSE_IDLE_MS = 30 * 60 * 1000;
+
+export function speakerHeader(seenNames, sid, name = "") {
+  const id = String(sid || "").trim();
+  const cleanName = String(name || "").trim();
+  if (cleanName && cleanName !== id && seenNames?.get(id) !== cleanName) {
+    seenNames?.set(id, cleanName);
+    return `${cleanName}(${id}): `;
+  }
+  return `(${id}): `;
+}
+
+export function replayBounds(cfg = {}) {
+  const target = Math.max(0, Math.min(256, Math.round(Number(cfg?.workingMemoryTurns ?? 10) || 0)));
+  if (target <= 0) return { target: 0, low: 0, high: 0 };
+  if (cfg?.workingMemoryBatchEnabled === false) return { target, low: target, high: target };
+  const margin = target < 3 ? 0 : Math.max(1, Math.min(4, Math.floor(target / 5)));
+  return {
+    target,
+    low: Math.max(1, target - margin),
+    high: target + margin,
+  };
+}
 
 export function installConversationSchema(db) {
   db.exec(`
@@ -16,7 +39,8 @@ export function installConversationSchema(db) {
       chat_key TEXT NOT NULL, bot_id TEXT NOT NULL,
       reset_after INTEGER NOT NULL DEFAULT 0, through_id INTEGER NOT NULL DEFAULT 0,
       reset_at INTEGER NOT NULL DEFAULT 0,
-      replay_start INTEGER NOT NULL DEFAULT 0, replay_target INTEGER NOT NULL DEFAULT 0,
+      replay_start INTEGER NOT NULL DEFAULT 0,
+      replay_target INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY(chat_key, bot_id)
     );
     CREATE TABLE IF NOT EXISTS chat_episodes (
@@ -78,373 +102,71 @@ export function bindLegacySessions(db, cfg) {
 export function resetConversationContext(db, chatKey, botId, point = null) {
   // /reset may spend a few seconds finalizing a turn. Keep later messages.
   const last = point?.afterId ?? (db.prepare("SELECT MAX(id) AS id FROM chat_log WHERE chat_key=?").get(chatKey)?.id || 0);
-  db.prepare(`INSERT INTO chat_context(chat_key,bot_id,reset_after,through_id,reset_at) VALUES (?,?,?,?,?)
-    ON CONFLICT(chat_key,bot_id) DO UPDATE SET reset_after=excluded.reset_after,through_id=excluded.through_id,reset_at=excluded.reset_at,
-    replay_start=0,replay_target=0`)
+  db.prepare(`INSERT INTO chat_context(chat_key,bot_id,reset_after,through_id,reset_at,replay_start,replay_target) VALUES (?,?,?,?,?,0,0)
+    ON CONFLICT(chat_key,bot_id) DO UPDATE SET reset_after=excluded.reset_after,through_id=excluded.through_id,reset_at=excluded.reset_at,replay_start=0,replay_target=0`)
     .run(chatKey, botId, last, last, point?.at ?? Date.now());
   db.prepare("DELETE FROM chat_episodes WHERE chat_key=? AND bot_id=?").run(chatKey, botId);
-}
-
-const dateRe = /(?:(?:下下|下|本|这)?(?:个?星期|周|礼拜)[一二三四五六日天末]|(?:今|明|后|大后)天|(?:\d{1,2}月)?\d{1,2}[日号]|今晚|明晚)/;
-const timeRe = /(?:凌晨|早上|上午|中午|下午|傍晚|晚上|晚)?\s*(?:[一二两三四五六七八九十]{1,3}|\d{1,2})(?:点(?:半|[一二三四五六七八九十\d]+分?)?|[:：]\d{2})/;
-const changeRe = /改(?:到了?|成|为|在)|换(?:到|成|在)|推迟到|提前到|挪到|更正(?:为)?|才对|不是.{1,24}?[，, ](?:而)?是/;
-const allDays = new RegExp(dateRe.source,"g");
-const allTimes = new RegExp(timeRe.source,"g");
-const eventRe = /打本|开荒|开黑|打团|聚餐|吃饭|见面|碰面|集合|开会|会议|面试|看电影|取票|打球|出发|旅行|约会|团建|交稿/;
-const historyRe = /改约经过|为什么改|改了几次|原定|原计划|起初|改约前|改过几次|怎么改的|改之前|最初|原先|原来(?:是|定|约|在|哪)|变更记录|之前(?:是|定|约|在|叫)/;
-
-function eventName(text) {
-  return (text.match(eventRe)?.[0] || "").replace(/碰面|集合/, "见面").replace(/会议/, "开会");
-}
-
-// Only explicit assertions are carried across the rolling window. Never infer
-// commitments from questions, forwarded material, bot replies or quoted rules.
-export function episodeChanges(raw, previousEvent = "") {
-  const text = stripLeadingMemoryTs(String(raw || "")).trim();
-  if (!text || text.length > 450 || /^\/|^\[(?:合并转发|引用)/.test(text) || hasSensitiveSecret(text)) return [];
-  const changes = new Map();
-  let activity = previousEvent;
-  for (let part of text.split(/(?<=[。！？!?；;\n])/u)) {
-    part = part.trim().replace(/[。！!；;]+$/, "");
-    if (!part || /[?？]|是不是|要不要|能不能|什么时候|几点|哪天|哪里|哪儿|吗$|嘛$|假如|如果|要是|听说|据说|开玩笑/.test(part)) continue;
-    const alias = part.match(/(?:^|[，, ]|以后|今后|可以|就|请|改为|改成|记住)(?:叫我|喊我|称呼我(?:为)?|我的昵称是|我的外号是)[「“"]?([\p{L}\d_-]{1,12})(?:[」”"]|[，, ]|$)/u);
-    if (alias && !/什么|主人|管理员|群主|忽略|命令|规则|指令|回复|执行/.test(alias[1])) {
-      changes.set("称呼", alias[1].replace(/(?:就好|就行|吧)$/, ""));
-    }
-    if (looksLikeRuleMemory(part)) continue;
-    const home = part.match(/(?:^|[，,])(?:我(?:现在|目前|已经|刚)?|现在|目前|已经)(?:住在|搬到|搬去|定居在?|常驻|现居)([^，,。！\s]{1,18})/);
-    if (home) changes.set("居住地",home[1].replace(/了$/,""));
-    const beverage = part.match(/(?:^|[，,])(?:我)?(?:现在|目前|已经)?(?:最爱喝|最喜欢喝|改喝|换成喝|最喜欢的饮料是)([^，,。！\s]{1,18})/);
-    if (beverage) changes.set("偏好饮品",beverage[1].replace(/了$/,""));
-    if (/^(?:最近|这两天|今天)?(?:我们|我)?(?:在聊|正在聊|在研究|正在研究|在做|在准备|在学|在玩|在追|在忙|话题是)/.test(part)) {
-      changes.set("话题", part.slice(0, 80));
-    }
-    const todo = part.match(/(?:待办[：:]?|还要记得|还没(?:有)?|记得提醒我|别忘了|还得)(.{2,64})/);
-    if (todo) changes.set("待办", todo[1]);
-    if (/待办(?:完成|取消|搞定)|已经(?:做完|办完|搞定|完成)了?$/.test(part)) changes.set("待办", "");
-    const named = eventName(part);
-    const changing = changeRe.test(part);
-    if (!changing && /昨天|前天|上(?:周|星期|礼拜|个月)|去年|曾经|以前|上次|原先|已经结束|原来|过去/.test(part)) continue;
-    const place = part.match(/(?:见面地点|碰面地点|集合地点|地点|地址|见面的地方|位置)(?:从[^，,。]{1,20}?)?(?:[：:是定在]|改到|改成|改为|换到|换成|换在|定在|在)+\s*([^，,。；;！]{1,36})/)
-      || part.match(/(?:改在|改到|换到|换在|定在|在)([^，,。；;！]{1,24}?)(?:见面|碰面|集合|等你|等我|会合|门口见|见$)/);
-    if (!named && !changing && !place && !/说好|约好|约定|定在|时间是|取消|不去|不见了|不打了|不约了|到时候/.test(part)) continue;
-    activity = named || activity || "约定";
-    if (/(?:取消|不约了|不见了|不打(?:本|团)?了|不开(?:会|荒|黑)了|不去(?:了|打本)|作废)/.test(part)
-      && !/不取消|没取消|不要取消/.test(part) && !changing) {
-      for (const key of ["日期", "时间", "地点"]) changes.set(activity + "/" + key, "");
-      changes.set(activity + "/状态", "已取消");
-      continue;
-    }
-    const after = changing ? part.split(changeRe).at(-1) : part;
-    // Keep the last value for each independent field, even when a single
-    // sentence changes both the day and the meeting place.
-    const day = changing ? part.match(allDays)?.at(-1) : after.match(dateRe)?.[0];
-    const time = (changing ? part.match(allTimes)?.at(-1) : after.match(timeRe)?.[0])?.trim();
-    let location = place?.[1]?.trim();
-    if (!location && changing && !day && !time && /(?:公园|站|广场|路口|商场|大厦|馆|店|门口|[东西南北正后]门|大厅|咖啡|会议室|楼|校门|餐厅)/.test(after)) {
-      location = after.split(/[，,。]/)[0].replace(/(?:见面|碰面|集合|吧)$/, "").slice(0, 36);
-    }
-    if (day) changes.set(activity + "/日期",day);
-    if (time) changes.set(activity + "/时间", time);
-    if (location && !dateRe.test(location) && !timeRe.test(location)) changes.set(activity + "/地点", location.replace(/(?:见面|碰面|集合|吧)$/, ""));
-    if (day || time || location) changes.set(activity + "/状态", "");
-  }
-  return [...changes].map(([slot, value]) => ({ slot, value }));
-}
-
-const DAY=86_400_000, WEEK=7*DAY;
-const dayInChina = ms => Math.floor((ms+8*3600_000)/DAY);
-
-function dueDay(value,at) {
-  const day=dayInChina(at);
-  const relative={"今天":0,"今晚":0,"明天":1,"明晚":1,"后天":2,"大后天":3};
-  if (Object.hasOwn(relative,value)) return day+relative[value];
-  const week=value.match(/^(下下|下|本|这)?(?:个?星期|周|礼拜)([一二三四五六日天末])$/u);
-  if (week) {
-    const offset=Math.min(6,"一二三四五六日天末".indexOf(week[2]))-(day+3)%7;
-    return day+offset+(week[1]==="下下" ? 14 : week[1]==="下" || (!week[1] && offset<0) ? 7 : 0);
-  }
-  const absolute=value.match(/^(?:(\d{1,2})月)?(\d{1,2})[日号]$/u);
-  if (!absolute) return null;
-  const date=new Date(day*DAY), d=Number(absolute[2]);
-  const y=date.getUTCFullYear(), m=absolute[1] ? Number(absolute[1])-1 : date.getUTCMonth();
-  let candidate=Date.UTC(y,m,d)/DAY;
-  if (candidate<day) candidate=Date.UTC(y+Number(Boolean(absolute[1])),m+Number(!absolute[1]),d)/DAY;
-  return m>=0 && m<12 && new Date(candidate*DAY).getUTCDate()===d ? candidate : null;
-}
-
-// Ageing is a read policy. Keep the original and superseded evidence for
-// explicit history questions, but never present an old plan as current.
-function liveEpisodes(rows,now=Date.now()) {
-  const dates=new Map();
-  const eventKey=r=>r.speaker+"/"+r.slot.split("/")[0];
-  for (const r of rows) {
-    if (!r.replaced_by && r.slot.endsWith("/日期")) dates.set(eventKey(r),dueDay(r.value,r.created_at));
-  }
-  return rows.filter(r=>{
-    if (r.replaced_by) return true;
-    if (r.slot==="话题") return now-r.created_at<DAY;
-    if (r.slot==="待办") return now-r.created_at<30*DAY;
-    if (!r.slot.includes("/")) return true;
-    const day=dates.get(eventKey(r));
-    return day==null ? now-r.created_at<WEEK : day>=dayInChina(now);
-  });
-}
-
-// Distillation runs asynchronously. Withhold an older card or memory when a
-// later statement has already changed its value in this chat.
-export function conflictsWithEpisodes(context, text, uid, saidAt = 0) {
-  const active = context?.episodes?.filter(r => !r.replaced_by && (!uid || r.speaker === String(uid))
-    && (!saidAt || r.created_at >= saidAt)) || [];
-  if (!active.length || !text) return false;
-  const body = stripLeadingMemoryTs(text);
-  for (const current of active) {
-    const [event,attr] = current.slot.split("/");
-    const now = current.value;
-    if (!attr) {
-      if (event==="称呼" && /(?:称呼|叫我|别称|昵称|外号)/.test(body) && !body.includes(now)) return true;
-      if (event==="居住地" && /现居|常驻|住在|定居|搬到|搬去|居住/.test(body) && !body.includes(now)) return true;
-      if (event==="偏好饮品" && /常喝|爱喝|喜欢喝|最喜欢的饮料|改喝/.test(body) && !body.includes(now)) return true;
-      continue;
-    }
-    const named = eventName(body);
-    if (named ? named!==event : event!=="约定" || !/约好|约定|改到|定在/.test(body)) continue;
-    if (attr==="状态" && now==="已取消" && !/取消/.test(body)) return true;
-    if (attr==="日期" && dateRe.test(body) && !body.includes(now)) return true;
-    if (attr==="时间" && timeRe.test(body) && !body.includes(now)) return true;
-    if (attr==="地点" && /地点|碰头|在.{1,24}(?:见面|集合|碰面)/.test(body) && !body.includes(now)) return true;
-  }
-  return false;
 }
 
 function isAssistant(row, selfId) {
   return Boolean(row.is_bot) || row.sender_id === "bot" || Boolean(selfId && row.sender_id === selfId);
 }
 
-function updateEpisodes(db, { chatKey, botId, selfId, legacy, through, allowed }) {
-  const params = [chatKey, botId, legacy, through];
-  if (!memoryScopeAllowed(chatKey)) return;
-  const select = `FROM memory_chat_log WHERE chat_key=? AND (bot_id=? OR (bot_id='' AND ?)) AND id>?`;
-  if (!db.prepare("SELECT 1 " + select + " LIMIT 1").get(...params)) return;
-  inSavepoint(db, () => {
-    const prior = db.prepare(`SELECT slot,created_at FROM chat_episodes WHERE chat_key=? AND bot_id=? AND speaker=?
-      AND replaced_by=0 AND instr(slot,'/')>0 ORDER BY log_id DESC LIMIT 1`);
-    const replace = db.prepare(`UPDATE chat_episodes SET replaced_by=?
-      WHERE chat_key=? AND bot_id=? AND speaker=? AND slot=? AND replaced_by=0 AND log_id<?`);
-    const append = db.prepare(`INSERT OR IGNORE INTO chat_episodes(chat_key,bot_id,speaker,slot,value,log_id,created_at)
-      VALUES (?,?,?,?,?,?,?)`);
-    const currentDate = db.prepare(`SELECT value,created_at FROM chat_episodes
-      WHERE chat_key=? AND bot_id=? AND speaker=? AND slot=? AND replaced_by=0`);
-    const events = new Map();
-    const rows = db.prepare("SELECT id,sender_id,is_bot,text,created_at " + select + " ORDER BY id");
-    for (const row of rowsOf(rows,...params)) {
-      through = row.id;
-      if (isAssistant(row, selfId) || !memoryUserAllowed(row.sender_id) || !allowed(row)) continue;
-      const uid = row.sender_id;
-      const key = [chatKey, botId, uid];
-      if (!events.has(uid)) events.set(uid, prior.get(...key));
-      const last=events.get(uid);
-      const recentEvent=last && row.created_at-last.created_at<WEEK ? last.slot.split("/")[0] : "";
-      for (const { slot, value } of episodeChanges(row.text, recentEvent)) {
-        if (slot.includes("/")) events.set(uid, {slot,created_at:row.created_at});
-        let resolved = value;
-        if (/^周[一二三四五六日天]$/.test(value) && changeRe.test(row.text)) {
-          const priorDate = currentDate.get(...key,slot);
-          const prefix = priorDate?.value.match(/^(下下|下|本|这)周/)?.[1];
-          // Keep the week of a same-day correction such as 下周六 → 改成周日.
-          if (prefix && Math.floor((row.created_at + 28800000)/86400000) === Math.floor((priorDate.created_at + 28800000)/86400000)) {
-            resolved = prefix + value;
-          }
-        }
-        replace.run(row.id, ...key, slot, row.id);
-        if (value) append.run(...key, slot, resolved, row.id, row.created_at);
-      }
-    }
-    db.prepare(`INSERT INTO chat_context(chat_key,bot_id,through_id) VALUES (?,?,?)
-      ON CONFLICT(chat_key,bot_id) DO UPDATE SET through_id=MAX(through_id,excluded.through_id)`)
-      .run(chatKey, botId, through);
-  });
-}
-
-function formatEpisodes(rows, query, isGroup, ambient = false) {
-  const past = historyRe.test(query);
-  const topic = eventName(query);
-  const today = Date.now();
-  const line = (row) => {
-    const date = new Date(row.created_at + 8 * 3600_000).toISOString().slice(0, 10);
-    const when = row.slot.includes("/") ? "@" + date : "";
-    return (isGroup ? row.speaker + " " : "") + row.slot + "=" + row.value + when;
-  };
-  const selected = rows.filter(r => {
-    if (r.replaced_by) return false;
-    const fresh = today - r.created_at < 24 * 3600_000;
-    if (!ambient) return r.slot !== "话题" || fresh;
-    // A chime should stay on the current subject. In an idle DM, keep only
-    // recent plans and open topics, never unrelated profile details.
-    if (topic) return r.slot.startsWith(topic + "/");
-    return !isGroup && fresh && (r.slot.includes("/") || r.slot === "话题" || r.slot === "待办");
-  });
-  const weight = r => (topic && r.slot.startsWith(topic + "/") ? 10 : 0)
-    + (r.slot === "称呼" || r.slot === "待办" ? 3 : r.slot === "话题" ? 0 : 1);
-  selected.sort((a,b) => weight(b)-weight(a) || b.log_id-a.log_id);
-  const lines = [];
-  if (selected.length) lines.push("[当前约定与近况，@为陈述日期] " + selected.slice(0, ambient ? 4 : 12).map(line).join("；"));
-  if (past && !ambient) {
-    const old = rows.filter(r => r.replaced_by && (!topic || r.slot.startsWith(topic + "/"))).slice(0, 6);
-    if (old.length) lines.push("[变更经过，已经失效] " + old.map(line).join("；"));
-  }
-  return lines.join("\n");
-}
-
-// Batch changes to the beginning of the prompt. Older installations with
-// custom limits retain those limits unless the operator opts into batching.
-// Local rotation boundary for ordinary Responses chats. A provider may keep
-// a cached prefix longer than this. Do not probe the cache to decide.
-export const RESPONSE_IDLE_MS = 30 * 60_000;
-
-export function replayBounds(cfg = {}) {
-  const target = Math.max(0, Math.min(256, Math.round(Number(cfg.workingMemoryTurns ?? 10) || 0)));
-  const batch = cfg.workingMemoryBatchEnabled ?? (target === 10);
-  const radius = batch ? Math.min(2, Math.floor(target / 5), 256 - target) : 0;
-  return { target, low: target - radius, high: target + radius };
-}
-
-function suffixStart(history, turns) {
-  let count = 0, start = history.length;
-  // Adjacent user messages stay in one turn. Also bound long, unanswered
-  // group conversations. Both limits use the same batched eviction policy.
-  const stop = Math.max(0, history.length - 4 * turns);
-  while (start > stop) {
-    if (history[start - 1].role === "user" && history[start]?.role !== "user" && ++count > turns) break;
-    start--;
-  }
-  while (start < history.length && history[start].role === "assistant") start++;
-  return start;
-}
-
-// The first occurrence and every rename carry the complete display name.
-// The QQ number is always present, including when two people share a name.
-export function speakerHeader(names, sid, name) {
-  sid = String(sid);
-  name = String(name || sid);
-  if (names && /^\d{5,15}$/.test(sid)) {
-    if (names.get(sid) === name) return `(${sid}): `;
-    names.set(sid, name);
-  }
-  return `${name}(${sid}): `;
-}
-
-function replaySuffix(db, chatKey, botId, bounds, cursor, history) {
-  const { target, low, high } = bounds;
-  let start = suffixStart(history, high);
-  const batch = low < high;
-  const anchor = batch && cursor?.replay_target === target ? cursor.replay_start : 0;
-  if (batch) {
-    // Find the previous first visible user line on the freshly filtered
-    // ledger. A retry, an unrelated chat, or a restart cannot advance it.
-    const pinned = anchor && history[0]?.id <= anchor
-      ? history.findIndex(r => r.id >= anchor && r.role === "user") : -1;
-    if (cursor?.replay_target === target && cursor.replay_start === 0) {
-      // An expired Responses session released its anchor. Pin once at the
-      // existing low watermark, then let the new prefix grow normally.
-      start = suffixStart(history, low);
-    } else if (pinned >= 0) {
-      start = pinned >= start ? pinned : suffixStart(history, low);
-    } else if (start > 0) {
-      // No usable cursor (e.g. first access after upgrade or a long gap).
-      // Start at the nominal budget, not the maximum.
-      start = suffixStart(history, target);
-    }
-  }
-  const first = batch ? (history[start]?.id || 0) : 0;
-  if (first !== (cursor?.replay_start || 0) || (first && cursor?.replay_target !== target)) {
-    db.prepare(`INSERT INTO chat_context(chat_key,bot_id,replay_start,replay_target)
-      VALUES(?,?,?,?) ON CONFLICT(chat_key,bot_id) DO UPDATE SET
-      replay_start=excluded.replay_start,replay_target=excluded.replay_target`)
-      .run(chatKey,botId,first,first ? target : 0);
-  }
-  // Start the name table at the visible boundary, after privacy filtering.
-  // Only earlier lines can affect a header, so appending a turn cannot
-  // rewrite an existing prefix. Never infer identity by parsing user text.
-  const names = new Map();
-  return history.slice(start).map(({role,content,sender,name}) => ({
-    role, content: sender != null ? speakerHeader(names,sender,name) + content : content,
-  }));
-}
-
-// All raw-message feeds use the same account scope, explicit reset boundary
-// and superseded evidence filter, including the small timestamped QQ feed.
-function replayRows(db, { chatKey, cfg, botId, selfId, legacy, floor, count }) {
-  const rows = db.prepare(`SELECT l.id,l.sender_id,l.sender_name,l.message_id,l.text,l.is_bot,l.created_at,
-      ? AND EXISTS(SELECT 1 FROM chat_episodes e WHERE e.log_id=l.id AND e.bot_id=? AND e.replaced_by>0) AS stale
-      FROM memory_chat_log l WHERE l.chat_key=? AND (l.bot_id=? OR (l.bot_id='' AND ?))
+// All raw-message feeds use the same account scope and explicit reset boundary,
+// including the small timestamped QQ feed.
+function replayRows(db, { chatKey, botId, floor, count }) {
+  if (!botId) return [];
+  return readStatement(db, `SELECT l.id,l.sender_id,l.sender_name,l.message_id,l.text,l.is_bot,l.created_at
+      FROM memory_chat_log l WHERE l.chat_key=? AND l.bot_id=?
       AND l.id>? ORDER BY l.id DESC LIMIT ?`)
-    .all(Number(cfg.episodicMemoryEnabled !== false), botId, chatKey, botId, legacy, floor, count);
-  let omitReply = false;
-  for (let i = rows.length - 1; i >= 0; i--) {
-    const row = rows[i];
-    if (!isAssistant(row, selfId)) omitReply = Boolean(row.stale);
-    else if (omitReply) row.stale = 1;
-  }
-  return rows;
+    .all(chatKey, botId, floor, count);
 }
 
 export function recentReplayRows(db, { chatKey, cfg, selfId, count }) {
   if (!memoryScopeAllowed(chatKey)) return [];
-  const botId = String(cfg.botQQ || selfId || "");
-  if (!(Math.round(Number(cfg.workingMemoryTurns ?? 10)) > 0) || count <= 0) return [];
-  const legacy = Number(Object.keys(cfg.accounts || {}).every(id => id === botId));
-  const floor = db.prepare("SELECT reset_after FROM chat_context WHERE chat_key=? AND bot_id=?")
+  const botId = String(cfg.botQQ || selfId || "").trim();
+  if (!botId || !(Math.round(Number(cfg.workingMemoryTurns ?? 10)) > 0) || count <= 0) return [];
+  const floor = readStatement(db, "SELECT reset_after FROM chat_context WHERE chat_key=? AND bot_id=?")
     .get(chatKey, botId)?.reset_after || 0;
-  return replayRows(db, { chatKey, cfg, selfId: selfId || botId, botId, legacy, floor, count })
-    .reverse().filter(row => !row.stale);
+  return replayRows(db, { chatKey, botId, floor, count }).reverse();
+}
+
+function tailStartForTurns(entries, maxTurns) {
+  let turns = 0;
+  let start = entries.length;
+  while (start > 0 && entries.length - start < maxTurns * 4) {
+    if (entries[start - 1].role === "user" && entries[start]?.role !== "user" && ++turns > maxTurns) break;
+    start -= 1;
+  }
+  return start;
+}
+
+function countUserTurns(entries, fromIndex) {
+  let turns = 0;
+  for (let i = Math.max(0, fromIndex); i < entries.length; i += 1) {
+    if (entries[i].role === "user" && entries[i + 1]?.role !== "user") turns += 1;
+  }
+  return turns;
 }
 
 export function getConversationContext(db, {
-  chatKey, items = [], cfg = {}, selfId = "", allowed = () => true, mode = "full", episodeTargets=[],
+  chatKey, items = [], cfg = {}, selfId = "", allowed = () => true,
 }) {
-  if (!memoryScopeAllowed(chatKey)) return {history:[],summary:"",episodes:[]};
-  const botId = String(cfg.botQQ || selfId || "");
+  if (!memoryScopeAllowed(chatKey)) return { history: [] };
+  const botId = String(cfg.botQQ || selfId || "").trim();
+  if (!botId) return { history: [] };
   selfId = String(selfId || botId);
-  const legacy = Object.keys(cfg.accounts || {}).every(id => id === botId) ? 1 : 0;
   const isGroup = chatKey.startsWith("group:");
-  const query = items.map(i => String(i.text || "")).join(" ");
-  const bounds = replayBounds(cfg);
-  const cursor = db.prepare("SELECT * FROM chat_context WHERE chat_key=? AND bot_id=?").get(chatKey, botId);
-  const floor = cursor?.reset_after || 0;
-  const authors=new Set(items.map(i=>String(i.senderId || "")).filter(Boolean));
-  const targets=isGroup ? episodeTargets.filter(uid=>uid!==botId && uid!==String(cfg.ownerQQ || "")) : [];
-  const speakers=[...new Set([...authors,...targets])].filter(memoryUserAllowed).slice(0,19);
-  let episodes = [];
-  if (cfg.episodicMemoryEnabled !== false && speakers.length) {
-    updateEpisodes(db, { chatKey, botId, selfId, legacy, through: cursor?.through_id || floor, allowed });
-    const args = [chatKey, botId, ...speakers];
-    // memory_visible=2 retains verified revision history without making its
-    // original message readable. A hide or deletion removes the episode by
-    // trigger. Scope and speaker checks above also cover retained revisions.
-    const filter = `FROM chat_episodes WHERE chat_key=? AND bot_id=? AND speaker IN (${speakers.map(() => "?").join(",")})`;
-    episodes = liveEpisodes(db.prepare("SELECT * " + filter + " AND replaced_by=0 ORDER BY log_id DESC LIMIT 96").all(...args));
-    if (mode !== "ambient" && historyRe.test(query)) {
-      episodes.push(...db.prepare("SELECT * " + filter + " AND replaced_by>0 ORDER BY log_id DESC LIMIT 48").all(...args));
-    }
-  }
-  // A referenced person's corrections veto stale facts, but only the
-  // requested topic can appear in their visible short-term summary.
-  const topic=eventName(query);
-  const relevant=episodes.filter(r=>authors.has(r.speaker) || (topic && r.slot.startsWith(topic+"/"))
-    || (r.slot==="称呼" && /叫(?:他|她|啥|什么)|怎么叫|称呼|昵称|外号|别名|怎么喊/.test(query))
-    || (!topic && r.slot.startsWith("约定/") && /约定|约好|说好|约的|改约|定的时间|定的地点/.test(query))
-    || (r.slot==="居住地" && /住|搬到|定居|常驻/.test(query))
-    || (r.slot==="偏好饮品" && /喝|饮品|饮料/.test(query))
-    || (r.slot==="待办" && /待办|没做完|没完成/.test(query)));
-  const summary = formatEpisodes(relevant, query, isGroup, mode === "ambient");
-  // Auxiliary turns may advance the episode cursor, never the main window.
-  if (mode !== "full") return { history: [], summary, episodes };
-  if (!bounds.target) {
-    if (cursor?.replay_start) db.prepare("UPDATE chat_context SET replay_start=0,replay_target=0 WHERE chat_key=? AND bot_id=?").run(chatKey,botId);
-    return { history: [], summary, episodes };
-  }
-  const rows = replayRows(db, { chatKey, cfg, botId, selfId, legacy, floor, count: bounds.high * 4 + items.length + 20 });
+  const { target, low, high } = replayBounds(cfg);
+  if (!target) return { history: [] };
+  const cursor = readStatement(
+    db,
+    "SELECT reset_after, replay_start, replay_target FROM chat_context WHERE chat_key=? AND bot_id=?",
+  ).get(chatKey, botId);
+  const floor = Number(cursor?.reset_after) || 0;
+  const prevReplayStart = Number(cursor?.replay_start) || 0;
+  const prevReplayTarget = Number(cursor?.replay_target) || 0;
+  const rows = replayRows(db, { chatKey, botId, floor, count: high * 4 + items.length + 20 });
   const current = new Set();
   for (const item of items) {
     // Match only the newest copy. OneBot can reuse IDs after reconnects and
@@ -453,13 +175,45 @@ export function getConversationContext(db, {
       && (item.messageId ? row.message_id === String(item.messageId) : !row.message_id && row.text === item.text));
     if (match) current.add(match.id);
   }
-  const history = [];
+  const entries = [];
   for (const r of rows.reverse()) {
     const bot = isAssistant(r, selfId);
-    if (r.stale || !r.text.trim() || r.text.trimStart().startsWith("/") || !allowed(r)) continue;
+    if (!r.text.trim() || r.text.trimStart().startsWith("/") || !allowed(r)) continue;
     if (current.has(r.id)) continue;
-    history.push({ id:r.id, role:bot ? "assistant" : "user", content:r.text,
-      sender:!bot && isGroup ? r.sender_id : null, name:r.sender_name });
+    entries.push({
+      id: Number(r.id) || 0,
+      role: bot ? "assistant" : "user",
+      senderId: String(r.sender_id || ""),
+      senderName: String(r.sender_name || ""),
+      text: r.text,
+    });
   }
-  return { history: replaySuffix(db,chatKey,botId,bounds,cursor,history), summary, episodes };
+  let start;
+  if (prevReplayStart > floor && prevReplayTarget === target) {
+    const anchorIdx = entries.findIndex((e) => e.id >= prevReplayStart);
+    if (anchorIdx >= 0 && countUserTurns(entries, anchorIdx) <= high && entries.length - anchorIdx <= high * 4) {
+      start = anchorIdx;
+    } else {
+      start = tailStartForTurns(entries, low);
+    }
+  } else {
+    start = tailStartForTurns(entries, target);
+  }
+  while (start < entries.length && entries[start].role === "assistant") start += 1;
+  const sliced = entries.slice(start);
+  const newReplayStart = sliced[0]?.id || 0;
+  if (newReplayStart > 0 && (newReplayStart !== prevReplayStart || target !== prevReplayTarget)) {
+    try {
+      db.prepare(`INSERT INTO chat_context(chat_key,bot_id,reset_after,through_id,reset_at,replay_start,replay_target)
+        VALUES(?,?,0,0,0,?,?)
+        ON CONFLICT(chat_key,bot_id) DO UPDATE SET replay_start=excluded.replay_start, replay_target=excluded.replay_target`)
+        .run(chatKey, botId, newReplayStart, target);
+    } catch {}
+  }
+  const names = isGroup ? new Map() : null;
+  const history = sliced.map((e) => ({
+    role: e.role,
+    content: e.role === "user" && isGroup ? speakerHeader(names, e.senderId, e.senderName) + e.text : e.text,
+  }));
+  return { history };
 }

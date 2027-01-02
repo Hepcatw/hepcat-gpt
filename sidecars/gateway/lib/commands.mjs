@@ -20,15 +20,19 @@ import { truncateText as safeTruncate } from "../../../shared/md-to-plain.mjs";
 import { formatUsd } from "../../../shared/openai-pricing.mjs";
 import {
   clearTokenUsage,
+  getActiveBotId,
   getChatSession,
+  getDb,
+  getEstimatedCostSince,
   getLastChatContextTokens,
   getLastTokenUsage,
-  getEstimatedCostSince,
   getTokenUsageStats,
   getUserProfile,
+  isNoMemoryUser,
   listMemories,
 } from "../../../shared/memory.mjs";
-import { getMsg } from "../../../shared/onebot.mjs";
+import { memoryScopeAllowed } from "../../../shared/memory-access.mjs";
+import { buildMessageSegments, getMsg, sendPrivateMsg } from "../../../shared/onebot.mjs";
 import { getPersona } from "../../../shared/personas.mjs";
 import {
   blockUser,
@@ -50,6 +54,7 @@ export function createOwnerSlashCommandHandler(ctx) {
     getSelfId,
     getOwnerAcpClient,
     getChatAcpClient,
+    getBgAcpClient,
     getOpenAiClient,
     resolveAgyBinary,
     resolveStealImageSource,
@@ -59,6 +64,7 @@ export function createOwnerSlashCommandHandler(ctx) {
     isGroupMuted,
     listActiveMutedGroups,
     abortChatInFlight,
+    cancelActiveChatTurn,
     resetChatSession,
     applyTierToModelId,
     resolveChatModelId,
@@ -98,6 +104,7 @@ export function createOwnerSlashCommandHandler(ctx) {
     buildPhoneHealthReport,
     buildServicesStatusReport,
     restartAllowedService,
+    controlSillyTavern,
     formatProfileReport,
   } = reports;
 
@@ -109,18 +116,98 @@ export function createOwnerSlashCommandHandler(ctx) {
     groupDebounceSeq?.set(gid,(groupDebounceSeq.get(gid) || 0) + 1);
   }
 
+  function unescapeCqText(s) {
+    return String(s || "")
+      .replaceAll("&#91;", "[")
+      .replaceAll("&#93;", "]")
+      .replaceAll("&#44;", ",")
+      .replaceAll("&amp;", "&");
+  }
+
+  function parseCqProtocolCommandText(cqRaw, selfIdStr) {
+    const src = String(cqRaw || "");
+    const parts = [];
+    let i = 0;
+    while (i < src.length) {
+      const cqStart = src.indexOf("[CQ:", i);
+      if (cqStart === -1) {
+        parts.push(unescapeCqText(src.slice(i)));
+        break;
+      }
+      if (cqStart > i) {
+        parts.push(unescapeCqText(src.slice(i, cqStart)));
+      }
+      const cqEnd = src.indexOf("]", cqStart + 4);
+      if (cqEnd === -1) {
+        parts.push(unescapeCqText(src.slice(cqStart)));
+        break;
+      }
+      const inner = src.slice(cqStart + 4, cqEnd);
+      const comma = inner.indexOf(",");
+      const cqType = (comma === -1 ? inner : inner.slice(0, comma)).trim();
+      if (cqType === "at" && comma !== -1) {
+        const params = inner.slice(comma + 1).split(",");
+        for (const kv of params) {
+          const eq = kv.indexOf("=");
+          if (eq !== -1 && kv.slice(0, eq).trim() === "qq") {
+            const qq = unescapeCqText(kv.slice(eq + 1)).trim();
+            if (qq && qq !== selfIdStr) parts.push(` @${qq} `);
+          }
+        }
+      }
+      i = cqEnd + 1;
+    }
+    return parts.join("").trim();
+  }
+
+  function normalizeSlashCommandInput(evt, text, selfIdStr) {
+    if (Array.isArray(evt?.message)) {
+      const textParts = [];
+      for (const seg of evt.message) {
+        if (seg?.type === "text") {
+          textParts.push(String(seg?.data?.text ?? ""));
+        } else if (seg?.type === "at") {
+          const qq = String(seg?.data?.qq ?? "").trim();
+          if (qq && qq !== selfIdStr) textParts.push(` @${qq} `);
+        }
+      }
+      return textParts.join("").trim();
+    }
+    if (typeof evt?.raw_message === "string") {
+      return parseCqProtocolCommandText(evt.raw_message, selfIdStr);
+    }
+    if (typeof evt?.message === "string") {
+      return parseCqProtocolCommandText(evt.message, selfIdStr);
+    }
+    let s = String(text ?? "").trim();
+    if (selfIdStr && s.startsWith(`@${selfIdStr}`)) {
+      const afterPos = 1 + selfIdStr.length;
+      const nextCode = afterPos < s.length ? s.charCodeAt(afterPos) : 0;
+      const isDigit = nextCode >= 48 && nextCode <= 57;
+      if (!isDigit) {
+        s = s.slice(afterPos).trim();
+      }
+    }
+    return s;
+  }
+
   async function handleOwnerSlashCommand(evt, text, cfg, { replyToId = null, images = [] } = {}) {
     const selfIdStr = String(getSelfId() || "").trim();
-    let trimmed = String(text || "")
-      .replace(/\[(?:图片|商城表情|表情)(?::[^\]]+)?\]/g, "");
-    if (selfIdStr) {
-      trimmed = trimmed.replace(new RegExp(`@${selfIdStr}\\s*`, "g"), "");
-    }
-    trimmed = trimmed.trim();
+    const trimmed = normalizeSlashCommandInput(evt, text, selfIdStr);
     if (!trimmed.startsWith("/")) return false;
     const parts = trimmed.split(/\s+/);
     const cmd = parts[0].toLowerCase();
     const arg = parts.slice(1).join(" ").trim();
+    const requesterId = String(evt.user_id || "").trim();
+    const isOwner = Boolean(cfg.ownerQQ && requesterId === String(cfg.ownerQQ).trim());
+    const currentChatKey = evt.message_type === "group" && evt.group_id
+      ? `group:${evt.group_id}`
+      : `private:${requesterId}`;
+    const requireOwner = async (label = "该管理指令") => {
+      if (isOwner) return true;
+      await replyCommandOutput(evt, `🔒 ${label}仅限主人使用。`);
+      return false;
+    };
 
     if (cmd === "/收图" || cmd === "/偷图") {
       const targetUrl = await resolveStealImageSource(evt, cfg, replyToId);
@@ -131,12 +218,6 @@ export function createOwnerSlashCommandHandler(ctx) {
       const chatKey = evt.message_type === "group" && evt.group_id ? `group:${evt.group_id}` : `private:${evt.user_id}`;
       const senderId = String(evt.user_id || "");
       if (!arg) {
-        const pendingKey = `${chatKey}:${senderId}`;
-        pendingStealStickers.set(pendingKey, {
-          url: targetUrl,
-          chatKey,
-          expiresAt: Date.now() + 2 * 60 * 1000,
-        });
         const { builtinTags, extraCustom } = listAvailableStickerTags();
         const lines = [
           "已抓到这张图啦！请直接回复要打的标签（多个标签用空格隔开，2分钟内有效，回「取消」放弃）：",
@@ -145,21 +226,29 @@ export function createOwnerSlashCommandHandler(ctx) {
         if (extraCustom.length > 0) {
           lines.push(`已有自定义标签：${extraCustom.join("、")}`);
         }
-        await replyCommandOutput(evt, lines.join("\n"));
+        const replyRes = await replyCommandOutput(evt, lines.join("\n"));
+        if (replyRes !== false && replyRes?.ok !== false) {
+          const pendingKey = `${chatKey}:${senderId}`;
+          pendingStealStickers.set(pendingKey, {
+            url: targetUrl,
+            chatKey,
+            expiresAt: Date.now() + 2 * 60 * 1000,
+          });
+        }
         return true;
       }
       try {
         const saved = await stealStickerFromUrl({
           url: targetUrl,
           tags: arg,
-          note: `主人收录 ${arg}`,
+          note: `${cfg.ownerQQ && senderId === String(cfg.ownerQQ) ? "主人" : senderId}收录 ${arg}`,
           sourceChat: chatKey,
         });
         await replyCommandOutput(
           evt,
           saved.existed
             ? `这张表情已经在库里啦，已补充标签：${saved.tags}`
-            : `已收图到本地表情库！标签：${saved.tags}`,
+            : `已收图到本地表情库喵！标签：${saved.tags}`,
         );
       } catch (err) {
         await replyCommandOutput(evt, `收图失败：${err?.message || err}`);
@@ -169,7 +258,7 @@ export function createOwnerSlashCommandHandler(ctx) {
     if (cmd === "/偷图标签" || cmd === "/收图标签" || cmd === "/偷图列表" || cmd === "/收图列表") {
       const { total, tags } = summarizeCustomStickerTags();
       if (total === 0) {
-        await replyCommandOutput(evt, "还没有收录任何自定义表情。引用图片发 `/偷图 标签` 即可收录。");
+        await replyCommandOutput(evt, "还没有收录任何自定义表情喵~ 引用图片发 `/收图 标签` 就能收图啦。");
         return true;
       }
       const tagStr = tags.length > 0
@@ -181,7 +270,7 @@ export function createOwnerSlashCommandHandler(ctx) {
     if (cmd === "/上下文" || cmd === "/ctx" || cmd === "/context") {
       const targetKey = evt.message_type === "group" && evt.group_id
         ? `group:${evt.group_id}`
-        : getOwnerPrivateChatKey(evt.user_id, Boolean(cfg.ownerQQ && String(evt.user_id) === String(cfg.ownerQQ)));
+        : getOwnerPrivateChatKey(evt.user_id, true);
       const sess = getChatSession(targetKey);
       const model = resolveChatModelId(cfg, targetKey);
       if (!sess?.conversationId) {
@@ -206,10 +295,10 @@ export function createOwnerSlashCommandHandler(ctx) {
     if (cmd === "/本轮用量" || cmd === "/last" || cmd === "/lastusage") {
       const targetKey = evt.message_type === "group" && evt.group_id
         ? `group:${evt.group_id}`
-        : getOwnerPrivateChatKey(evt.user_id, Boolean(cfg.ownerQQ && String(evt.user_id) === String(cfg.ownerQQ)));
+        : getOwnerPrivateChatKey(evt.user_id, true);
       const u = getLastTokenUsage(targetKey);
       if (!u) {
-        await replyCommandOutput(evt, `📊 会话（${targetKey}）暂无用量记录。`);
+        await replyCommandOutput(evt, `📊 会话（${targetKey}）暂无用量记录喵~`);
         return true;
       }
       const inp = Number(u.input_tokens) || 0;
@@ -238,6 +327,7 @@ export function createOwnerSlashCommandHandler(ctx) {
       return true;
     }
     if (cmd === "/控制台" || cmd === "/panel" || cmd === "/webui") {
+      if (!(await requireOwner("控制台地址查询"))) return true;
       const port = Number(process.env.HEPCAT_WEB_PORT) || 8092;
       const lines = [`🖥️ Hepcat Web 控制台：`, `· 本机打开：http://127.0.0.1:${port}`];
       const ifaces = os.networkInterfaces();
@@ -255,8 +345,28 @@ export function createOwnerSlashCommandHandler(ctx) {
       await replyCommandOutput(evt, lines.join("\n"));
       return true;
     }
-
+    if (cmd === "/status") {
+      await replyCommandOutput(
+        evt,
+        `状态: ${cfg.paused ? "已暂停" : "运行中"} | 试运行: ${cfg.dryRun ? "开" : "关"} | 人设: ${cfg.activePersona}`,
+      );
+      return true;
+    }
+    if (evt.message_type === "private" && (cmd === "/tasks" || cmd === "/worklist")) {
+      const senderId = String(evt.user_id || "");
+      const modeVal = getOwnerPrivateMode(senderId);
+      const curMode = modeVal === "work" ? "工作模式" : "聊天模式";
+      const workRun = activeChatRuns.get(`private:${senderId}:work`);
+      const chatRun = activeChatRuns.get(`private:${senderId}`);
+      const fmt = (run) => (run ? `运行中（已跑 ${Math.round((Date.now() - run.startedAt) / 1000)}s）` : "空闲");
+      await replyCommandOutput(
+        evt,
+        `当前模式：【${curMode}】\n· 工作会话：${fmt(workRun)}\n· 聊天会话：${fmt(chatRun)}`,
+      );
+      return true;
+    }
     if (cmd === "/监控" || cmd === "/排障" || cmd === "/diag" || cmd === "/monitor") {
+      if (!(await requireOwner("监控与排障指令"))) return true;
       const subParts = arg ? arg.split(/\s+/) : [];
       const sub = (subParts[0] || "").toLowerCase();
       const subRest = subParts.slice(1).join(" ").trim();
@@ -280,15 +390,14 @@ export function createOwnerSlashCommandHandler(ctx) {
     // 1) /停 — Abort current in-flight reply without clearing conversation context
     if (cmd === "/停" || cmd === "/stop" || cmd === "/cancel") {
       const isGroup = Boolean(evt.message_type === "group" && evt.group_id);
-      const isOwnerPriv = Boolean(!isGroup && cfg.ownerQQ && String(evt.user_id) === String(cfg.ownerQQ));
       const targetKey = isGroup
         ? `group:${evt.group_id}`
-        : getOwnerPrivateChatKey(evt.user_id, isOwnerPriv);
+        : getOwnerPrivateChatKey(evt.user_id, true);
       const existing = getChatSession(targetKey);
+      const runningInfo = activeChatRuns.get(targetKey);
       const hadPrivBuffered = Boolean(!isGroup && privateBuffers?.has?.(targetKey));
-      const wasRunning = activeChatRuns.has(targetKey) || chatQueues.has(targetKey) || hadPrivBuffered;
+      const wasRunning = Boolean(runningInfo || chatQueues.has(targetKey) || hadPrivBuffered);
       abortChatInFlight(targetKey);
-      activeChatRuns.delete(targetKey);
       if (isGroup) {
         const gid = String(evt.group_id);
         discardGroup(gid);
@@ -301,13 +410,17 @@ export function createOwnerSlashCommandHandler(ctx) {
         privateFirstAt?.delete?.(targetKey);
         if (privateDebounceSeq) privateDebounceSeq.set(targetKey, (privateDebounceSeq.get(targetKey) || 0) + 1);
       }
-      const acp = isOwnerPriv ? getOwnerAcpClient() : getChatAcpClient();
-      if (acp && existing?.conversationId) {
-        acp.cancelTurn?.(existing.conversationId);
+      const cancelIds = new Set([runningInfo?.convId, existing?.conversationId].filter(Boolean));
+      for (const cid of cancelIds) {
+        getOwnerAcpClient?.()?.cancelTurn?.(cid);
+        getChatAcpClient?.()?.cancelTurn?.(cid);
+        getOpenAiClient?.()?.cancelTurn?.(cid);
       }
-      const oai = getOpenAiClient?.();
-      if (oai && existing?.conversationId) {
-        oai.cancelTurn?.(existing.conversationId);
+      if (runningInfo?.bgCancel) {
+        try { runningInfo.bgCancel(); } catch {}
+      } else if (runningInfo?.bgConvId) {
+        runningInfo.bgClient?.cancelTurn?.(runningInfo.bgConvId);
+        getBgAcpClient?.()?.cancelTurn?.(runningInfo.bgConvId);
       }
       await replyCommandOutput(
         evt,
@@ -351,6 +464,8 @@ export function createOwnerSlashCommandHandler(ctx) {
       const until = Date.now() + mins * 60_000;
       groupMutedUntil.set(gid, until);
       discardGroup(gid);
+      cancelActiveChatTurn?.(`group:${gid}`, "mute");
+      abortChatInFlight?.(`group:${gid}`);
       groupFollowUpState.delete(gid);
       groupChimeInState.delete(gid);
       await replyCommandOutput(
@@ -382,6 +497,7 @@ export function createOwnerSlashCommandHandler(ctx) {
 
     // 3) /加白 & /退白 & /白名单 — Quick group whitelist management
     if (cmd === "/加白" || cmd === "/入白" || cmd === "/加群白名单" || cmd === "/allowgroup") {
+      if (!(await requireOwner("群白名单管理"))) return true;
       const gid = (arg && /^\d{5,15}$/.test(arg))
         ? arg
         : (evt.message_type === "group" && evt.group_id ? String(evt.group_id) : "");
@@ -405,6 +521,7 @@ export function createOwnerSlashCommandHandler(ctx) {
       return true;
     }
     if (cmd === "/退白" || cmd === "/移白" || cmd === "/删白" || cmd === "/取消白名单" || cmd === "/denygroup") {
+      if (!(await requireOwner("群白名单管理"))) return true;
       const gid = (arg && /^\d{5,15}$/.test(arg))
         ? arg
         : (evt.message_type === "group" && evt.group_id ? String(evt.group_id) : "");
@@ -431,6 +548,7 @@ export function createOwnerSlashCommandHandler(ctx) {
       return true;
     }
     if (cmd === "/白名单" || cmd === "/whitelist" || cmd === "/群列表") {
+      if (!(await requireOwner("群白名单管理"))) return true;
       const low = arg.toLowerCase();
       if (low === "全开" || low === "all" || low === "on") {
         saveConfig({ ...cfg, allowAllGroups: true });
@@ -459,12 +577,154 @@ export function createOwnerSlashCommandHandler(ctx) {
 
     // 4) /档案 — User profile viewer & cleaner
     if (cmd === "/档案" || cmd === "/profile" || cmd === "/profiles") {
-      await replyCommandOutput(evt, safeTruncate(formatProfileReport(arg), 2800));
+      const reportText = safeTruncate(
+        formatProfileReport(arg, { requesterId, isOwner, chatKey: currentChatKey }),
+        2800,
+      );
+      if (evt.message_type === "group" && isOwner) {
+        const dmTargetId = String(evt.user_id || cfg.ownerQQ || "").trim();
+        if (dmTargetId && typeof sendPrivateMsg === "function" && typeof buildMessageSegments === "function") {
+          try {
+            await sendPrivateMsg(resolveOneBotConnection(cfg), dmTargetId, buildMessageSegments({ text: reportText }));
+            await replyCommandOutput(evt, "已私聊发你，避免在群里泄露跨群/私聊档案。");
+            return true;
+          } catch {}
+        }
+        await replyCommandOutput(evt, "为避免在群里泄露跨群/私聊档案，请私聊发送 /档案 查看。");
+        return true;
+      }
+      await replyCommandOutput(evt, reportText);
+      return true;
+    }
+
+    // 5) /手机 — Hardware & battery health check
+    if (cmd === "/手机" || cmd === "/phone" || cmd === "/机身") {
+      if (!(await requireOwner("手机状态查询"))) return true;
+      try {
+        const report = await buildPhoneHealthReport();
+        await replyCommandOutput(evt, report);
+      } catch (err) {
+        await replyCommandOutput(evt, `获取手机状态失败：${err?.message || String(err)}`);
+      }
+      return true;
+    }
+
+    // 6) /服务 — Service status + WorkBuddy proxy health + safe single-service restart
+    if (cmd === "/服务" || cmd === "/service" || cmd === "/svc") {
+      if (!(await requireOwner("系统服务管理"))) return true;
+      const subParts = arg ? arg.split(/\s+/) : [];
+      const sub = (subParts[0] || "").toLowerCase();
+      const target = subParts.slice(1).join(" ").trim();
+      try {
+        if (!sub || sub === "状态" || sub === "status") {
+          await replyCommandOutput(evt, await buildServicesStatusReport());
+        } else if (sub === "重启" || sub === "restart") {
+          await replyCommandOutput(evt, `🔄 正在重启服务 ${target || "(未指定)"}...`);
+          const msg = await restartAllowedService(target);
+          await replyCommandOutput(evt, msg);
+        } else {
+          await replyCommandOutput(evt, "用法：/服务（查看状态与WorkBuddy签到）｜ /服务 重启 <snow|dsh|web|qq2|hepcatui|wbproxy|st>");
+        }
+      } catch (err) {
+        await replyCommandOutput(evt, `服务操作失败：${err?.message || String(err)}`);
+      }
+      return true;
+    }
+
+    // 6.5) /酒馆 — SillyTavern local service control (status/start/stop/restart/open/log/update)
+    if (cmd === "/酒馆" || cmd === "/st" || cmd === "/tavern" || cmd === "/sillytavern") {
+      if (!(await requireOwner("酒馆服务控制"))) return true;
+      const subParts = arg ? arg.split(/\s+/) : [];
+      const sub = (subParts[0] || "状态").toLowerCase();
+      const extra = subParts.slice(1).join(" ").trim();
+      try {
+        if (sub === "更新" || sub === "update" || sub === "upgrade") {
+          await replyCommandOutput(evt, "🔄 正在拉取 SillyTavern 最新版本并更新依赖，请稍候...");
+        } else if (sub === "重启" || sub === "restart" || sub === "reload") {
+          await replyCommandOutput(evt, "🔄 正在重启 SillyTavern 酒馆，请稍候...");
+        } else if (sub === "启动" || sub === "开" || sub === "start" || sub === "up") {
+          await replyCommandOutput(evt, "🚀 正在检查/启动 SillyTavern 酒馆...");
+        }
+        const msg = await controlSillyTavern(sub, extra);
+        await replyCommandOutput(evt, safeTruncate(msg, 2800));
+      } catch (err) {
+        await replyCommandOutput(evt, `酒馆操作失败：${err?.message || String(err)}`);
+      }
+      return true;
+    }
+
+    // 7) /账号 — agy CLI version, login email, and one-click update
+    if (cmd === "/账号" || cmd === "/agy" || cmd === "/account") {
+      if (!(await requireOwner("账号管理"))) return true;
+      const low = arg.toLowerCase();
+      const env = { ...process.env, HOME: os.homedir(), PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin" };
+      if (low === "更新" || low === "update" || low === "upgrade") {
+        await replyCommandOutput(evt, "🔄 正在检查并更新 agy CLI，请稍候...");
+        try {
+          const beforeVer = String((await execFileAsync(resolveAgyBinary(), ["--version"], { timeout: 10000, env })).stdout || "").trim();
+          const { stdout, stderr } = await execFileAsync(resolveAgyBinary(), ["update"], { timeout: 120000, env });
+          const afterVer = String((await execFileAsync(resolveAgyBinary(), ["--version"], { timeout: 10000, env })).stdout || "").trim();
+          const outText = String(stdout || stderr || "").trim();
+          const changed = beforeVer && afterVer && beforeVer !== afterVer;
+          const tip = changed ? "\n💡 版本已更新，建议发 /监控 恢复 让后台 ACP 进程加载新版。" : "";
+          await replyCommandOutput(evt, `⬆️ agy 更新结果（${beforeVer || "?"} → ${afterVer || "?"}）：\n${safeTruncate(outText, 1200)}${tip}`);
+        } catch (err) {
+          await replyCommandOutput(evt, `agy 更新失败：${err?.message || String(err)}`);
+        }
+        return true;
+      }
+      try {
+        const [verRes, loginRes] = await Promise.all([
+          execFileAsync(resolveAgyBinary(), ["--version"], { timeout: 10000, env }).catch((e) => ({ stdout: "", stderr: e?.message })),
+          execFileAsync(resolveAgyBinary(), ["login", "--status"], { timeout: 15000, env }).catch((e) => ({ stdout: e?.stdout || "", stderr: e?.stderr || e?.message })),
+        ]);
+        const ver = String(verRes.stdout || verRes.stderr || "未知").trim();
+        const loginInfo = String(loginRes.stdout || loginRes.stderr || "未知").trim();
+        await replyCommandOutput(
+          evt,
+          `🤖 agy CLI 状态\n· 版本：${ver}\n· 账号：${loginInfo}\n💡 发 /账号 更新 可检查升级；发 /额度 可实时查剩余额度。`,
+        );
+      } catch (err) {
+        await replyCommandOutput(evt, `查询 agy 状态失败：${err?.message || String(err)}`);
+      }
+      return true;
+    }
+
+    // 8) /清理会话 — Clean old agy conversations safely (preview by default, confirm to delete)
+    if (cmd === "/清理会话" || cmd === "/clean") {
+      if (!(await requireOwner("会话清理"))) return true;
+      const env = { ...process.env, HOME: os.homedir(), PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin" };
+      const tokens = arg ? arg.split(/\s+/) : [];
+      const confirmed = tokens.some((t) => /^(?:确认|执行|yes|-y|ok)$/i.test(t));
+      const dayToken = tokens.find((t) => /^\d+d?$/i.test(t));
+      const days = dayToken ? Math.max(1, Math.min(365, Number(dayToken.replace(/d$/i, "")))) : 7;
+      const args = ["conversations", "clean", "--older-than", `${days}d`, "--keep-recent", "15", confirmed ? "--yes" : "--dry-run"];
+      try {
+        const { stdout, stderr } = await execFileAsync(resolveAgyBinary(), args, { timeout: 30000, env });
+        const raw = String(stdout || stderr || "").trim() || "没有符合清理条件的旧会话。";
+        const snap = readAgySummariesSnapshot();
+        const header = confirmed
+          ? `🧹 已清理 ${days} 天前的旧会话（保留最近 15 个）：`
+          : `🧹 清理预览（${days} 天前，保留最近 15 个，未实际删除）：`;
+        const footer = confirmed
+          ? (snap.ok ? `\n当前剩余：${snap.total} 个会话（约 ${snap.diskMb}MB）` : "")
+          : `\n💡 确认删除请发：/清理会话 ${days} 确认`;
+        await replyCommandOutput(evt, safeTruncate(`${header}\n${raw}${footer}`, 2600));
+      } catch (err) {
+        await replyCommandOutput(evt, `清理会话失败：${err?.message || String(err)}`);
+      }
       return true;
     }
     if (cmd === "/pause" || cmd === "/silent") {
+      if (!(await requireOwner("暂停控制"))) return true;
       saveConfig({ ...cfg, paused: true });
       onPause?.();
+      if (activeChatRuns) {
+        for (const runKey of [...activeChatRuns.keys()]) {
+          cancelActiveChatTurn?.(runKey, "pause");
+          abortChatInFlight?.(runKey);
+        }
+      }
       for (const gid of new Set([...groupTimers.keys(), ...groupBuffers.keys()])) discardGroup(gid);
       for (const timer of privateTimers.values()) clearTimeout(timer);
       privateTimers.clear();
@@ -475,23 +735,37 @@ export function createOwnerSlashCommandHandler(ctx) {
       return true;
     }
     if (cmd === "/resume" || cmd === "/active") {
+      if (!(await requireOwner("恢复控制"))) return true;
       saveConfig({ ...cfg, paused: false });
       await replyCommandOutput(evt, "已恢复运行。");
       return true;
     }
     if (cmd === "/dryrun") {
-      const next = arg === "off" || arg === "false" ? false : true;
+      if (!(await requireOwner("演练模式开关"))) return true;
+      const lowArg = arg.trim().toLowerCase();
+      const next = ["off", "false", "0", "关", "关闭"].includes(lowArg) ? false : true;
       saveConfig({ ...cfg, dryRun: next });
       await replyCommandOutput(evt, `试运行模式已${next ? "开启" : "关闭"}。`);
       return true;
     }
-    if (cmd === "/persona" && arg) {
+    if (cmd === "/persona") {
+      if (!arg) {
+        const cur = getPersona(cfg.activePersona || "default");
+        const curLabel = cur ? `${cur.name} (${cur.id})` : (cfg.activePersona || "default");
+        await replyCommandOutput(evt, `当前人设卡: ${curLabel}\n用法：/persona <人设ID>`);
+        return true;
+      }
       const p = getPersona(arg);
       if (!p) {
         await replyCommandOutput(evt, `未找到人设卡: ${arg}`);
       } else {
         saveConfig({ ...cfg, activePersona: p.id });
-        await replyCommandOutput(evt, `已切换人设卡为: ${p.name} (${p.id})，立即生效`);
+        if (!isOpenAiBackend(cfg)) {
+          try { syncCatWorkspace(p); } catch {}
+          await replyCommandOutput(evt, `已切换人设卡为: ${p.name} (${p.id})，已同步至系统提示词`);
+        } else {
+          await replyCommandOutput(evt, `已切换人设卡为: ${p.name} (${p.id})，立即生效`);
+        }
       }
       return true;
     }
@@ -520,10 +794,11 @@ export function createOwnerSlashCommandHandler(ctx) {
         return true;
       }
       if ((cfg.ownerQQ && targetQQ === String(cfg.ownerQQ)) || (getSelfId() && targetQQ === String(getSelfId()))) {
-        await replyCommandOutput(evt, "不能拉黑主人或机器人自己。");
+        await replyCommandOutput(evt, "不能拉黑主人或机器人自己喵~");
         return true;
       }
-      const reasonText = arg.replace(targetQQ, "").replace(/^[@\s]+/, "").trim() || "主人手动拉黑";
+      const isBossCaller = Boolean(cfg.ownerQQ && String(evt.user_id) === String(cfg.ownerQQ));
+      const reasonText = arg.replace(targetQQ, "").replace(/^[@\s]+/, "").trim() || (isBossCaller ? "主人手动拉黑" : `${evt.user_id} 手动拉黑`);
       blockUser(targetQQ, { category: "manual", reason: reasonText });
       await replyCommandOutput(evt, `已将 ${targetQQ} 加入静默黑名单（以后不再看、不记、不回他的消息）。解封请用 /解封 ${targetQQ}`);
       return true;
@@ -549,7 +824,7 @@ export function createOwnerSlashCommandHandler(ctx) {
     if (cmd === "/model" || cmd === "/模型") {
       const targetKey = evt.message_type === "group" && evt.group_id
         ? `group:${evt.group_id}`
-        : getOwnerPrivateChatKey(evt.user_id, Boolean(cfg.ownerQQ && String(evt.user_id) === String(cfg.ownerQQ)));
+        : getOwnerPrivateChatKey(evt.user_id, true);
 
       if (isOpenAiBackend(cfg)) {
         const effortListText = VALID_OPENAI_EFFORTS.join(" | ");
@@ -570,7 +845,6 @@ export function createOwnerSlashCommandHandler(ctx) {
           if (!second && isValidOpenAiEffort(asEffortOnly)) {
             return { model: "", effort: asEffortOnly, effortOnly: true, error: "" };
           }
-          // Allow "<model>-<effort>" shorthand only if original token is not itself a preset model
           if (!second && !OPENAI_PRESET_MODELS.includes(first.toLowerCase())) {
             const m = first.match(/^(.+?)-(none|low|med|medium|high|x-?high|max)$/i);
             if (m && normalizeOpenAiModelId(m[1])) {
@@ -617,7 +891,7 @@ export function createOwnerSlashCommandHandler(ctx) {
             `· 默认思考强度：${defaultEffort}`,
           ];
           if (!lock?.tier && last?.model) {
-            lines.push(`· 上次自动路由：${last.model}（${last.tier} / ${last.source}）`);
+            lines.push(`· 上次思考档位：${last.model}（${last.tier} / ${last.source}）`);
           }
           const others = Object.entries(overrides).filter(([k, v]) => k !== targetKey && v);
           if (others.length) {
@@ -734,7 +1008,7 @@ export function createOwnerSlashCommandHandler(ctx) {
           manualTierLocks.set(targetKey, { tier: parsed.effort, lockedAt: Date.now() });
           onceTierHints.delete(targetKey);
           const baseModel = resolveChatModelId(cfg, targetKey);
-          await replyCommandOutput(evt, `已手动锁定当前会话（${targetKey}）思考档位为 ${parsed.effort}（模型：${baseModel}）；发 /think auto 恢复自动路由。`);
+          await replyCommandOutput(evt, `已手动锁定当前会话（${targetKey}）思考档位为 ${parsed.effort}（模型：${baseModel}）；发 /think auto 恢复默认档位。`);
           return true;
         }
         const chatModels = { ...(cfg.chatModels || {}), [targetKey]: parsed.model };
@@ -810,7 +1084,7 @@ export function createOwnerSlashCommandHandler(ctx) {
           `· 全局默认：${globalModel}`,
         ];
         if (!lock?.tier && last?.model) {
-          lines.push(`· 上次自动路由：${last.model}（${last.tier} / ${last.source}）`);
+          lines.push(`· 上次思考档位：${last.model}（${last.tier} / ${last.source}）`);
         }
         const others = Object.entries(overrides).filter(([k, v]) => k !== targetKey && v);
         if (others.length) {
@@ -890,12 +1164,17 @@ export function createOwnerSlashCommandHandler(ctx) {
       return true;
     }
     if (cmd === "/think" || cmd === "/tier" || cmd === "/none" || cmd === "/low" || cmd === "/medium" || cmd === "/med" || cmd === "/high" || cmd === "/xhigh" || cmd === "/max") {
+      const openAiMode = isOpenAiBackend(cfg);
+      if (!openAiMode && evt.message_type === "group") {
+        await replyCommandOutput(evt, "/think 思考档位锁定在 ACP 模式下仅对私聊生效（群聊切模型请用 /model）。");
+        return true;
+      }
       const targetKey = evt.message_type === "group" && evt.group_id
         ? `group:${evt.group_id}`
-        : getOwnerPrivateChatKey(evt.user_id, Boolean(cfg.ownerQQ && String(evt.user_id) === String(cfg.ownerQQ)));
+        : getOwnerPrivateChatKey(evt.user_id, true);
       const rawArg = (cmd === "/think" || cmd === "/tier") ? String(arg || "").trim() : cmd.slice(1);
       const tokens = rawArg.split(/\s+/).filter(Boolean);
-      const isGlobal = tokens[0] && ["全局", "global", "default-all"].includes(tokens[0].toLowerCase());
+      const isGlobal = openAiMode && tokens[0] && ["全局", "global", "default-all"].includes(tokens[0].toLowerCase());
       let sub = String((isGlobal ? tokens[1] : tokens[0]) || "").trim().toLowerCase();
       if (sub === "med") sub = "medium";
       if (sub === "关" || sub === "无") sub = "none";
@@ -907,62 +1186,106 @@ export function createOwnerSlashCommandHandler(ctx) {
       }
 
       if (!sub || sub === "status") {
-        const enabled = cfg.autoThinkingRouter !== false;
         const lock = manualTierLocks.get(targetKey);
         const last = lastRoutedTier.get(targetKey);
         const baseModel = resolveChatModelId(cfg, targetKey);
-        const eligible = isAutoRouterModel(baseModel, cfg);
         const defaultEffort = String(cfg.openaiReasoningEffort || "medium").trim().toLowerCase();
         const lines = [
-          `思考档位路由状态（${targetKey}）：`,
-          `· 自动前置路由：${enabled ? (eligible ? "开启（群聊/私聊均生效）" : "开启（当前模型不支持思考档位，已跳过）") : "关闭"}`,
-          `· 当前会话锁档：${lock ? lock.tier : "无（自动）"}`,
-          `· 全局默认强度：${defaultEffort}`,
+          `思考档位状态（${targetKey}）：`,
+          `· 路由模式：确定性（手动锁档 -> <think>单次提示 -> 会话模型 -> 全局默认）`,
+          `· 当前会话锁档：${lock ? lock.tier : "无（跟随配置默认）"}`,
+          ...(openAiMode ? [`· 全局默认强度：${defaultEffort}`] : []),
           `· 当前基准模型：${baseModel}`,
         ];
         if (last) {
           lines.push(`· 上轮结果：${last.tier} -> ${last.model}（${last.source}: ${last.reason}）`);
         }
-        lines.push("用法：/think auto | none | low | medium | high | xhigh | max | on | off");
-        lines.push("切全局默认：/think 全局 <none|low|medium|high|xhigh|max>");
+        lines.push(openAiMode ? "用法：/think auto | none | low | medium | high | xhigh | max" : "用法：/think auto | low | medium | high | xhigh");
+        if (openAiMode) lines.push("切全局默认：/think 全局 <none|low|medium|high|xhigh|max>");
         await replyCommandOutput(evt, lines.join("\n"));
         return true;
       }
       if (sub === "auto" || sub === "default" || sub === "unlock") {
         manualTierLocks.delete(targetKey);
         onceTierHints.delete(targetKey);
-        await replyCommandOutput(evt, `已解除 ${targetKey} 的手动锁档，恢复自动思考档位路由。`);
+        const baseModel = resolveChatModelId(cfg, targetKey);
+        await replyCommandOutput(
+          evt,
+          openAiMode
+            ? `已解除 ${targetKey} 的手动锁档，恢复默认思考强度（${cfg.openaiReasoningEffort || "medium"}，模型：${baseModel}）。`
+            : `已解除 ${targetKey} 的手动锁档，恢复配置默认模型（${baseModel}）。`,
+        );
         return true;
       }
-      if (sub === "on" || sub === "enable") {
-        saveConfig({ ...cfg, autoThinkingRouter: true });
-        await replyCommandOutput(evt, "已开启自动思考档位前置路由（群聊与私聊均生效）。");
-        return true;
-      }
-      if (sub === "off" || sub === "disable") {
+      if (sub === "on" || sub === "enable" || sub === "off" || sub === "disable") {
         saveConfig({ ...cfg, autoThinkingRouter: false });
-        await replyCommandOutput(evt, `已关闭自动思考档位前置路由（将固定使用默认思考强度 ${cfg.openaiReasoningEffort || "medium"}）。`);
+        await replyCommandOutput(
+          evt,
+          openAiMode
+            ? `自然语言猜档位已停用；当前固定采用确定性档位选择（默认强度 ${cfg.openaiReasoningEffort || "medium"}，可用 /think <档位> 锁档）。`
+            : "自然语言猜档位已停用；当前采用确定性模型选择（可用 /think <档位> 锁档，/think auto 恢复默认）。",
+        );
         return true;
       }
-      if (["none", "low", "medium", "high", "xhigh", "max"].includes(sub)) {
+      const allowedTiers = openAiMode ? ["none", "low", "medium", "high", "xhigh", "max"] : ["low", "medium", "high", "xhigh"];
+      if (allowedTiers.includes(sub)) {
         manualTierLocks.set(targetKey, { tier: sub, lockedAt: Date.now() });
         onceTierHints.delete(targetKey);
         const baseModel = resolveChatModelId(cfg, targetKey);
-        const isGpt6 = /^gpt-6/i.test(baseModel);
-        const note = isGpt6 && sub === "none" ? "（GPT-6 最低档会自动对齐为 low）" : (!isGpt6 && sub === "max" ? "（非 GPT-6 最高档会自动对齐为 xhigh）" : "");
-        await replyCommandOutput(evt, `已手动锁定 ${targetKey} 思考档位为 ${sub}（模型：${baseModel}）${note}；发 /think auto 恢复自动路由。`);
+        if (openAiMode) {
+          const isGpt6 = /^gpt-6/i.test(baseModel);
+          const note = isGpt6 && sub === "none" ? "（GPT-6 最低档会自动对齐为 low）" : (!isGpt6 && sub === "max" ? "（非 GPT-6 最高档会自动对齐为 xhigh）" : "");
+          await replyCommandOutput(evt, `已手动锁定 ${targetKey} 思考档位为 ${sub}（模型：${baseModel}）${note}；发 /think auto 解除锁档恢复默认。`);
+        } else {
+          const nextModel = applyTierToModelId(baseModel, sub, cfg);
+          await replyCommandOutput(evt, `已手动锁定 ${targetKey} 思考档位为 ${sub}（${nextModel}）；发 /think auto 解除锁档恢复默认。`);
+        }
         return true;
       }
-      await replyCommandOutput(evt, "用法：/think [status|auto|none|low|medium|high|xhigh|max|on|off|全局 <档位>]");
+      await replyCommandOutput(evt, openAiMode
+        ? "用法：/think [status|auto|none|low|medium|high|xhigh|max|全局 <档位>]"
+        : "用法：/think [status|auto|low|medium|high|xhigh]");
       return true;
     }
     if (cmd === "/记忆" || cmd === "/memories") {
       const pageSize = 15;
       const page = Math.max(1, parseInt(arg || "1", 10) || 1);
       const offset = (page - 1) * pageSize;
-      const { total, memories } = listMemories({ limit: pageSize, offset });
+      const isGroupMemoryView = evt.message_type === "group" && Boolean(evt.group_id);
+      let total = 0;
+      let memories = [];
+      if (isGroupMemoryView) {
+        const groupScope = `group:${evt.group_id}`;
+        if (typeof memoryScopeAllowed === "function" && !memoryScopeAllowed(groupScope)) {
+          await replyCommandOutput(evt, "当前群已暂停或未开启记忆访问，无法在群里展示记忆（可在私聊发 /记忆 查看）。");
+          return true;
+        }
+        const db = typeof getDb === "function" ? getDb() : null;
+        const bot = typeof getActiveBotId === "function" ? getActiveBotId(db) : String(cfg.botQQ || "");
+        if (db && bot) {
+          const totalRow = db.prepare(
+            "SELECT COUNT(*) AS cnt FROM accessible_facts WHERE bot_id = ? AND scope = ? AND obsolete = 0 AND source <> 'diary' AND superseded_by = 0 AND revocation_fence = 0",
+          ).get(bot, groupScope);
+          const rows = db.prepare(
+            "SELECT id, scope, subject, about_qq, about_name, speaker_qq, content, tier FROM accessible_facts WHERE bot_id = ? AND scope = ? AND obsolete = 0 AND source <> 'diary' AND superseded_by = 0 AND revocation_fence = 0 ORDER BY id DESC LIMIT ? OFFSET ?",
+          ).all(bot, groupScope, pageSize, offset);
+          const noMem = (uid) => Boolean(uid && typeof isNoMemoryUser === "function" && isNoMemoryUser(uid));
+          total = Number(totalRow?.cnt || 0);
+          memories = rows.filter((m) => !noMem(m.about_qq) && !noMem(m.speaker_qq));
+        } else {
+          const listed = listMemories({ scope: groupScope, limit: pageSize, offset });
+          const noMem = (uid) => Boolean(uid && typeof isNoMemoryUser === "function" && isNoMemoryUser(uid));
+          total = listed.total;
+          memories = listed.memories.filter((m) => !noMem(m.about_qq) && !noMem(m.speaker_qq));
+        }
+      } else {
+        const isBossPriv = Boolean(cfg.ownerQQ && String(evt.user_id) === String(cfg.ownerQQ));
+        ({ total, memories } = isBossPriv
+          ? listMemories({ limit: pageSize, offset })
+          : listMemories({ scope: `private:${evt.user_id}`, limit: pageSize, offset }));
+      }
       if (total === 0) {
-        await replyCommandOutput(evt, "当前还没有保存任何记忆。");
+        await replyCommandOutput(evt, isGroupMemoryView ? "本群当前还没有可展示的记忆。" : "当前还没有保存任何记忆。");
         return true;
       }
       const totalPages = Math.max(1, Math.ceil(total / pageSize));
@@ -1020,6 +1343,7 @@ export function createOwnerSlashCommandHandler(ctx) {
       return true;
     }
     if (cmd === "/余额" || cmd === "/balance" || cmd === "/预算") {
+      if (!(await requireOwner("账户余额与预算管理"))) return true;
       const numMatch = arg.replace(/^[$￥]/, "").trim();
       if (numMatch && /^\d+(?:\.\d+)?$/.test(numMatch)) {
         const val = Number(numMatch);
@@ -1064,6 +1388,7 @@ export function createOwnerSlashCommandHandler(ctx) {
       const clearKeywords = new Set(["clear", "reset", "clean", "清空", "清除", "重置", "清零", "清空统计"]);
       const isGroupCmd = evt.message_type === "group" && Boolean(evt.group_id);
       if (isDirectClearCmd || clearKeywords.has(firstArg)) {
+        if (!(await requireOwner("清空 Token 统计"))) return true;
         const scopeArgRaw = String(isDirectClearCmd ? (parts[1] || "") : (parts[2] || "")).trim();
         const scopeArg = scopeArgRaw.toLowerCase();
         const isAllScope = scopeArg === "all" || scopeArg === "全部" || scopeArg === "global" || scopeArg === "全局";
@@ -1106,23 +1431,31 @@ export function createOwnerSlashCommandHandler(ctx) {
         if (v >= 1_000) return `${(v / 1000).toFixed(2)}k`;
         return String(v);
       };
-      const scopeChatKey = isGroupCmd ? `group:${evt.group_id}` : "";
+      const scopeChatKey = isGroupCmd
+        ? `group:${evt.group_id}`
+        : (isOwner ? "" : getOwnerPrivateChatKey(evt.user_id, true));
       const stats = getTokenUsageStats({ rangeHours, chatKey: scopeChatKey });
       const s = stats.summary || {};
       const curModel = resolveModelId(cfg);
-      const scopeTitle = isGroupCmd ? `本群 · ${rangeLabel}` : rangeLabel;
+      const scopeTitle = isGroupCmd
+        ? `本群 · ${rangeLabel}`
+        : (isOwner ? rangeLabel : `当前私聊 · ${rangeLabel}`);
       if (!s.calls) {
         await replyCommandOutput(evt, `📊 Token 用量（${scopeTitle}）\n当前模型：${curModel}\n暂无消耗记录。`);
         return true;
       }
-      const initialUsd = Number(cfg.openaiBudgetUsd) || 0;
-      const updatedAt = Number(cfg.openaiBudgetUpdatedAt) || 0;
-      let costLine = `估算费用：约 ${formatUsd(s.estimatedCostUsd || 0)}`;
-      if (initialUsd > 0) {
-        const sinceRes = getEstimatedCostSince(updatedAt);
-        costLine += ` ｜ 估算余额：约 ${formatUsd(initialUsd - sinceRes.costUsd)}`;
-      } else {
-        costLine += `（发 /余额 <美元> 可校准余额）`;
+      const initialUsd = isOwner ? (Number(cfg.openaiBudgetUsd) || 0) : 0;
+      const updatedAt = isOwner ? (Number(cfg.openaiBudgetUpdatedAt) || 0) : 0;
+      const openAiMode = isOpenAiBackend(cfg);
+      let costLine = "";
+      if (openAiMode || s.estimatedCostUsd > 0 || initialUsd > 0) {
+        costLine = `估算费用：约 ${formatUsd(s.estimatedCostUsd || 0)}`;
+        if (initialUsd > 0) {
+          const sinceRes = getEstimatedCostSince(updatedAt);
+          costLine += ` ｜ 估算余额：约 ${formatUsd(initialUsd - sinceRes.costUsd)}`;
+        } else if (isOwner) {
+          costLine += `（发 /余额 <美元> 可校准余额）`;
+        }
       }
       const uncachedInTok = (Number(s.inputTokens) || 0) + (Number(s.cachedWriteTokens) || 0);
       const cacheExtra = [];
@@ -1131,7 +1464,7 @@ export function createOwnerSlashCommandHandler(ctx) {
       const lines = [
         `📊 Token 用量（${scopeTitle}）`,
         `当前模型：${curModel}`,
-        costLine,
+        ...(costLine ? [costLine] : []),
         `总消耗：${fmtTok(s.totalTokens)}（${s.calls} 次调用${s.estimatedCalls > 0 ? `，含 ${s.estimatedCalls} 次估算` : ""}）`,
         `KV Cache 命中率：${s.cacheHitRate}%（命中 ${fmtTok(s.cachedReadTokens)}${cacheExtra.length ? ` · ${cacheExtra.join(" · ")}` : ""}）`,
         `输入 / 输出 / 思考：${fmtTok(uncachedInTok)} / ${fmtTok(s.outputTokens)} / ${fmtTok(s.thoughtTokens)}（思考占比 ${s.thoughtRatio}%）`,
@@ -1148,31 +1481,53 @@ export function createOwnerSlashCommandHandler(ctx) {
     }
     if (cmd === "/help" || cmd === "/帮助") {
       const openAiMode = isOpenAiBackend(cfg);
-      const helpLines = [
-        "📖 可用指令列表：",
-        "· /help | /帮助 — 查看本指令列表",
-        "· /控制台 | /panel — 获取 Web 控制台地址",
-        openAiMode
-          ? "· /监控 [会话|日志 词|恢复] — 全局排障监控与单点恢复"
-          : "· /监控 [会话|日志 词|恢复] — 全局排障监控与单点恢复 ACP",
-        "· /token | /用量 [24h|7d|30d|all|清空] | /余额 [美元] | /上下文 — 费用估算、余额倒扣与上下文",
-        "· /停 | /reset 或 /new — 中止当前回复（保留上下文）/ 重置会话",
-        "· /静音 [分钟] | /解禁 — 单群临时静音与解除",
-        "· /加白 | /退白 | /白名单 — 群白名单快速管理",
-        openAiMode
-          ? "· /model [全局|fast|list] <模型名> [档位] | /think [auto|on|off|none|low|med|high|xhigh|max|全局] | /persona <人设> — 模型/思考路由/人设"
-          : "· /model [全局] <家族> [档位] | /think [auto|on|off|none|low|med|high|xhigh|max|全局] | /persona <人设> — 模型/思考路由/人设",
-        "· /记忆 | /档案 [QQ/昵称|删 QQ] | /整理记忆 — 记忆与群友档案",
-        "· /收图 | /偷图标签 — 表情包收藏与标签查看",
-        "· /天气 [城市] | /好感 [榜/@某人] | /github — 本地零 Token 实用查询",
-        "· 🎨 画图/P图 & 🎙️ 语音整活 — 直接 @我 说画什么、引用图片让我改图，或让我用指定腔调发语音条",
-        "· /pause | /resume | /dryrun | /重启 — 暂停/演练/重启网关",
-        "· /黑名单 | /拉黑 | /解封 — 黑名单管理",
-      ];
+      const helpLines = openAiMode
+        ? [
+            "📖 可用指令列表：",
+            "· /help | /帮助 — 查看本指令列表",
+            "· /status | /tasks | /切换 | /工作 | /聊天 — 运行状态与工作、聊天会话",
+            "· /控制台 | /panel — 获取 Web 控制台地址",
+            "· /监控 [会话|日志 词|恢复] — 全局排障监控与单点恢复",
+            "· /token | /用量 [24h|7d|30d|all|清空] | /余额 [美元] | /本轮用量 | /上下文 — 费用估算、余额倒扣与上下文",
+            "· /停 | /reset 或 /new — 中止当前回复（保留上下文）/ 重置会话",
+            "· /静音 [分钟] | /解禁 — 单群临时静音与解除",
+            "· /加白 | /退白 | /白名单 — 群白名单快速管理",
+            "· /model [全局|fast|list] <模型名> [档位] | /think [auto|none|low|med|high|xhigh|max|全局] | /persona <人设> — 模型/手动锁档(auto恢复默认)/人设",
+            "· /记住 <内容> | /忘掉 <关键词> | /不记我 | /恢复记忆 — 显式个人记忆与隐私开关",
+            "· /记忆 | /档案 [QQ/昵称|删 QQ] | /整理记忆 — 记忆查看与群友档案",
+            "· /收图 | /偷图标签 — 表情包收藏与标签查看",
+            "· /天气 [城市] | /好感 [榜/@某人] | /github — 本地零 Token 实用查询",
+            "· 🎨 画图/P图 & 🎙️ 语音整活 — 直接 @我 说画什么、引用图片让我改图，或让我用指定腔调发语音条",
+            "· /pause | /resume | /dryrun | /重启 — 暂停/演练/重启网关",
+            "· /黑名单 | /拉黑 | /解封 — 黑名单管理",
+          ]
+        : [
+            "📖 主人可用指令列表：",
+            "· /help | /帮助 — 查看本指令列表",
+            "· /status | /tasks | /切换 | /工作 | /聊天 — 运行状态与工作、聊天会话",
+            "· /控制台 | /panel — 获取 Web 控制台地址",
+            "· /监控 [会话|日志 词|恢复] — 全局排障监控与单点恢复 ACP",
+            "· /手机 | /服务 [重启 名] — 手机电量温度体检 & 遥控外围服务",
+            "· /酒馆 [状态|启动|停止|重启|打开|日志|更新] — SillyTavern 启停/唤起/一键更新",
+            "· /账号 [更新] | /清理会话 [天数] — agy 版本账号与会话瘦身",
+            "· /额度 | /quota — 实时查询模型剩余额度与会话上下文（ACP）",
+            "· /token | /用量 [24h|7d|30d|all|清空] | /本轮用量 | /上下文 — 用量与上下文",
+            "· /停 | /reset 或 /new — 中止当前回复（保留上下文）/ 重置会话",
+            "· /静音 [分钟] | /解禁 — 单群临时静音与解除",
+            "· /加白 | /退白 | /白名单 — 群白名单快速管理",
+            "· /model [全局] <家族> [档位] | /think [auto|low|med|high|xhigh] | /persona <人设> — 模型/手动锁档(auto恢复默认)/人设",
+            "· /记住 <内容> | /忘掉 <关键词> | /不记我 | /恢复记忆 — 显式个人记忆与隐私开关",
+            "· /记忆 | /档案 [QQ/昵称|删 QQ] | /整理记忆 — 记忆查看与群友档案",
+            "· /收图 | /偷图标签 — 表情包收藏与标签查看",
+            "· /天气 [城市] | /好感 [榜/@某人] | /github — 本地零 Token 实用查询",
+            "· /pause | /resume | /dryrun | /重启 — 暂停/演练/重启网关",
+            "· /黑名单 | /拉黑 | /解封 — 黑名单管理",
+          ];
       await replyCommandOutput(evt, helpLines.join("\n"));
       return true;
     }
     if (cmd === "/重启" || cmd === "/restart") {
+      if (!(await requireOwner("重启网关"))) return true;
       await requestGatewayRestart("owner_command", 600, async state => {
         const text = state === "deferred"
           ? "已安排重启，等当前任务结束后执行。"
@@ -1190,12 +1545,28 @@ export function createOwnerSlashCommandHandler(ctx) {
       });
       return true;
     }
-    if (cmd === "/整理记忆" || cmd === "/distill") {
-      if (typeof ctx.runDistillNow !== "function") {
-        await replyCommandOutput(evt, "后台记忆整理未就绪（需要主模型连接）。");
+    if (cmd === "/额度" || cmd === "/quota") {
+      if (isOpenAiBackend(cfg)) {
+        await replyCommandOutput(evt, "当前为 OpenAI 后端，请使用 /余额 查看估算剩余余额，或 /token 查看消费明细。");
         return true;
       }
-      await replyCommandOutput(evt, "🧹 收到！已在后台开始全服记忆整理并追平积压，跑完后发送总战报~");
+      try {
+        const snap = await queryQuotaSnapshot(evt, cfg);
+        log(`Quota queried via ${snap.via}${snap.durationMs ? ` (${snap.durationMs}ms)` : ""}`);
+        const formatted = snap.raw ? formatQuotaOutput(snap.raw, snap) : "";
+        await replyCommandOutput(evt, formatted || "未获取到额度信息，请稍后再试。");
+      } catch (err) {
+        await replyCommandOutput(evt, `查询额度失败：${err?.message || String(err)}`);
+      }
+      return true;
+    }
+    if (cmd === "/整理记忆" || cmd === "/distill") {
+      if (!(await requireOwner("全服记忆整理"))) return true;
+      if (typeof ctx.runDistillNow !== "function") {
+        await replyCommandOutput(evt, "后台记忆整理未就绪。");
+        return true;
+      }
+      await replyCommandOutput(evt, "🧹 收到！已在后台开始全服记忆整理并追平积压，跑完给你发总战报喵~");
       ctx.runDistillNow(cfg, { force: true, drainAll: true })
         .then(async (res) => {
           if (!res.ok) {
@@ -1203,7 +1574,7 @@ export function createOwnerSlashCommandHandler(ctx) {
             return;
           }
           if (!res.results || res.results.length === 0) {
-            await replyCommandOutput(evt, "当前所有群都已是最新，没有需要整理的新聊天记录~");
+            await replyCommandOutput(evt, "当前所有群都已是最新，没有需要整理的新聊天记录喵~");
             return;
           }
           const byChat = new Map();
@@ -1220,17 +1591,17 @@ export function createOwnerSlashCommandHandler(ctx) {
           const summary = [...byChat.entries()]
             .map(([k, v]) => `· ${k}: 扫${v.processed}条(${v.batches}批) → 新增${v.saved}/更新${v.updated}/淘汰${v.superseded}记忆 · 画像${v.profiles}个`)
             .join("\n");
-          await replyCommandOutput(evt, `✅ 全服记忆整理完成：\n${summary}`);
+          await replyCommandOutput(evt, safeTruncate(`✅ 全服记忆整理完成：\n${summary}`, 2800));
         })
         .catch(async (err) => {
-          await replyCommandOutput(evt, `记忆整理失败：${err?.message || err}`);
+          await replyCommandOutput(evt, safeTruncate(`记忆整理失败：${err?.message || err}`, 1000)).catch(() => {});
         });
       return true;
     }
     if (cmd === "/reset" || cmd === "/new" || cmd === "/老吴") {
       const targetKey = evt.message_type === "group" && evt.group_id
         ? `group:${evt.group_id}`
-        : getOwnerPrivateChatKey(evt.user_id, Boolean(cfg.ownerQQ && String(evt.user_id) === String(cfg.ownerQQ)));
+        : getOwnerPrivateChatKey(evt.user_id, true);
       const reset = await resetChatSession(targetKey, cfg, () => {
         onceTierHints.delete(targetKey);
         lastRoutedTier.delete(targetKey);
@@ -1249,7 +1620,10 @@ export function createOwnerSlashCommandHandler(ctx) {
           if (privateDebounceSeq) privateDebounceSeq.set(targetKey, (privateDebounceSeq.get(targetKey) || 0) + 1);
         }
       });
-      await replyCommandOutput(evt, resetNotice(targetKey,reset));
+      const workReset = targetKey.endsWith(":work") && !reset.changed;
+      await replyCommandOutput(evt, workReset
+        ? (reset.hadSession ? "已重置当前会话，下一条工作消息将开启新任务。" : "当前会话已为空，下一条工作消息将开启新任务。")
+        : resetNotice(targetKey,reset));
       return true;
     }
     return false;

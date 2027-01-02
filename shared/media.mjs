@@ -12,6 +12,9 @@ import { imageExtension, limitMedia, oneBotMediaId, openMediaSource } from "./me
 
 const execFileAsync = promisify(execFile);
 const MAX_BYTES = 10 * 1024 * 1024; // 10 MB
+export const MAX_INLINE_IMAGE_BYTES = 4 * 1024 * 1024; // 4 MB
+export const MAX_INLINE_VIDEO_BYTES = 12 * 1024 * 1024; // 12 MB
+export const MAX_INLINE_AUDIO_BYTES = 5 * 1024 * 1024; // 5 MB
 const MAX_VIDEO_BYTES = 30 * 1024 * 1024; // 30 MB
 const MAX_AGE_MS = 24 * 3600 * 1000; // 24 hours
 const MAX_MEDIA_DIR_BYTES = 200 * 1024 * 1024; // 200 MB hard cap
@@ -21,23 +24,51 @@ const RESIZE_MIN_BYTES = 120 * 1024; // Only downscale files > 120 KB
 let lastMediaPruneAt = 0;
 
 async function downscaleImageIfLarge(filePath) {
-  let outPath;
+  let outPath = "";
   try {
     const ext = path.extname(filePath).toLowerCase();
-    if (![".jpg", ".jpeg", ".png", ".bmp", ".webp"].includes(ext)) return filePath;
     const st = fs.statSync(filePath);
+    const isOversized = st.size > MAX_INLINE_IMAGE_BYTES;
+    if (ext === ".gif") {
+      // Preserve normal animated GIFs <= 4 MB; for oversized 4-10 MB GIFs extract a scaled
+      // JPEG preview frame so AcpClient does not silently drop them.
+      if (!isOversized) return filePath;
+      outPath = filePath.replace(/\.[^.]+$/, ".resized.jpg");
+      try {
+        await execFileAsync(
+          "ffmpeg",
+          ["-y", "-protocol_whitelist", "file,pipe", "-i", filePath, "-vf", `scale='min(${RESIZE_MAX_EDGE},iw)':'min(${RESIZE_MAX_EDGE},ih)':force_original_aspect_ratio=decrease`, "-frames:v", "1", "-q:v", "4", outPath],
+          { timeout: 8000, windowsHide: true },
+        );
+      } catch {
+        if (process.platform !== "win32") {
+          await execFileAsync(
+            "convert",
+            [`${filePath}[0]`, "-auto-orient", "-resize", `${RESIZE_MAX_EDGE}x${RESIZE_MAX_EDGE}>`, "-strip", "-quality", "82", outPath],
+            { timeout: 8000 },
+          );
+        }
+      }
+      if (fs.existsSync(outPath) && fs.statSync(outPath).size > 0 && fs.statSync(outPath).size <= MAX_INLINE_IMAGE_BYTES) {
+        try { fs.unlinkSync(filePath); } catch {}
+        return outPath;
+      }
+      try { if (fs.existsSync(outPath)) fs.unlinkSync(outPath); } catch {}
+      return filePath;
+    }
+    if (![".jpg", ".jpeg", ".png", ".bmp", ".webp"].includes(ext)) return filePath;
     if (st.size < RESIZE_MIN_BYTES) return filePath;
 
     outPath = filePath.replace(/\.[^.]+$/, ".resized.jpg");
     if (process.platform === "win32") {
       const ps = [
         "Add-Type -AssemblyName System.Drawing;",
-        "$src = $env:HEPCAT_IMG_SRC; $dst = $env:HEPCAT_IMG_DST; $max = [int]$env:HEPCAT_IMG_MAX;",
+        "$src = $env:HEPCAT_IMG_SRC; $dst = $env:HEPCAT_IMG_DST; $max = [int]$env:HEPCAT_IMG_MAX; $force = $env:HEPCAT_IMG_FORCE -eq '1';",
         "$img = [System.Drawing.Image]::FromFile($src);",
         "try {",
         "  $w = $img.Width; $h = $img.Height;",
-        "  if ($w -le $max -and $h -le $max) { exit 2 }",
-        "  if ($w -ge $h) { $nw = $max; $nh = [int][Math]::Round($h * ($max / $w)) } else { $nh = $max; $nw = [int][Math]::Round($w * ($max / $h)) }",
+        "  if (-not $force -and $w -le $max -and $h -le $max) { exit 2 }",
+        "  if ($w -le $max -and $h -le $max) { $nw = $w; $nh = $h } elseif ($w -ge $h) { $nw = $max; $nh = [int][Math]::Round($h * ($max / $w)) } else { $nh = $max; $nw = [int][Math]::Round($w * ($max / $h)) }",
         "  $bmp = New-Object System.Drawing.Bitmap($nw, $nh);",
         "  try {",
         "    $g = [System.Drawing.Graphics]::FromImage($bmp);",
@@ -54,7 +85,7 @@ async function downscaleImageIfLarge(filePath) {
       await execFileAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], {
         timeout: 6000,
         windowsHide: true,
-        env: { ...process.env, HEPCAT_IMG_SRC: filePath, HEPCAT_IMG_DST: outPath, HEPCAT_IMG_MAX: String(RESIZE_MAX_EDGE) },
+        env: { ...process.env, HEPCAT_IMG_SRC: filePath, HEPCAT_IMG_DST: outPath, HEPCAT_IMG_MAX: String(RESIZE_MAX_EDGE), HEPCAT_IMG_FORCE: isOversized ? "1" : "0" },
       });
     } else {
       try {
@@ -78,7 +109,7 @@ async function downscaleImageIfLarge(filePath) {
     try { if (fs.existsSync(outPath)) fs.unlinkSync(outPath); } catch {}
   } catch {
     // Already small or converter unavailable -> clean up any partial output & keep original untouched
-    try { if (fs.existsSync(outPath)) fs.unlinkSync(outPath); } catch {}
+    try { if (outPath && fs.existsSync(outPath)) fs.unlinkSync(outPath); } catch {}
   }
   return filePath;
 }
@@ -195,7 +226,18 @@ export async function downloadInboundImages(images, conn, maxCount = 3) {
   const out = [];
   for (const img of images.slice(0, maxCount)) {
     const saved = await saveAttachment(img, conn, dir, "img", MAX_BYTES);
-    if (saved) out.push({ path: await downscaleImageIfLarge(saved.path), summary: img?.summary || "" });
+    if (saved) {
+      const finalPath = await downscaleImageIfLarge(saved.path);
+      let sizeBytes = saved.sizeBytes || 0;
+      try { sizeBytes = fs.statSync(finalPath).size; } catch {}
+      out.push({
+        path: finalPath,
+        sizeBytes,
+        oversized: sizeBytes > MAX_INLINE_IMAGE_BYTES,
+        summary: img?.summary || "",
+        ...(img?._sourceMeta ? { sourceMeta: img._sourceMeta } : {}),
+      });
+    }
   }
   return out;
 }
@@ -327,69 +369,4 @@ export async function downloadInboundAudios(audios, conn, { maxCount = 2, maxByt
     } catch {}
   }
   return out;
-}
-
-export async function extractVideoKeyframeGrid(videoPath, { durationSec = null } = {}) {
-  if (!videoPath || !fs.existsSync(videoPath)) return null;
-  const dir = getMediaDir();
-  const baseId = `vframe-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
-  const dur = Number.isFinite(Number(durationSec)) && Number(durationSec) > 0
-    ? Number(durationSec)
-    : (await probeVideoDuration(videoPath)) || 0;
-
-  const ratios = dur >= 2.5 ? [0.12, 0.38, 0.64, 0.88] : dur >= 0.8 ? [0.2, 0.75] : [0];
-  const framePaths = [];
-
-  try {
-    for (let i = 0; i < ratios.length; i++) {
-      const ts = dur > 0 ? Math.max(0, Math.min(dur - 0.05, dur * ratios[i])) : 0;
-      const outFrame = path.join(dir, `${baseId}-${i}.jpg`);
-      await execFileAsync(
-        "ffmpeg",
-        [
-          "-y",
-          "-ss", ts.toFixed(2),
-          "-protocol_whitelist", "file,pipe", "-i", videoPath,
-          "-frames:v", "1",
-          "-vf", "scale='min(480,iw)':-2",
-          "-q:v", "4",
-          outFrame,
-        ],
-        { timeout: 8000, windowsHide: true },
-      );
-      if (fs.existsSync(outFrame) && fs.statSync(outFrame).size > 0) {
-        framePaths.push(outFrame);
-      }
-    }
-
-    if (framePaths.length === 0) return null;
-    if (framePaths.length === 1) return framePaths[0];
-
-    const gridPath = path.join(dir, `${baseId}-grid.jpg`);
-    const tileLayout = framePaths.length >= 4 ? "2x2" : `${framePaths.length}x1`;
-    const inputs = [];
-    const filterParts = [];
-    for (let i = 0; i < framePaths.length; i++) {
-      inputs.push("-i", framePaths[i]);
-      filterParts.push(`[${i}:v]scale=480:360:force_original_aspect_ratio=decrease,pad=480:360:(ow-iw)/2:(oh-ih)/2:black[v${i}]`);
-    }
-    const concatRefs = framePaths.map((_, i) => `[v${i}]`).join("");
-    const filter = `${filterParts.join(";")};${concatRefs}concat=n=${framePaths.length}:v=1:a=0,tile=${tileLayout}:margin=4:padding=4[out]`;
-
-    await execFileAsync(
-      "ffmpeg",
-      ["-y", ...inputs, "-filter_complex", filter, "-map", "[out]", "-frames:v", "1", "-q:v", "3", gridPath],
-      { timeout: 10000, windowsHide: true },
-    );
-
-    if (fs.existsSync(gridPath) && fs.statSync(gridPath).size > 0) {
-      for (const fp of framePaths) {
-        try { fs.unlinkSync(fp); } catch {}
-      }
-      return gridPath;
-    }
-    return framePaths[0];
-  } catch {
-    return framePaths[0] || null;
-  }
 }

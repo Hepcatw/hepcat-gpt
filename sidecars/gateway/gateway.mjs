@@ -1,3 +1,5 @@
+import { shanghaiParts, shortTime } from "../../shared/shanghai-time.mjs";
+import { refreshSeenMemory, forgetSeenMemory } from "../../shared/seen-memory.mjs";
 import { execFile, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -6,42 +8,40 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { AcpClient } from "../../shared/acp-client.mjs";
+import { readMimicStyleDelta, isMimicTargetRecentlyActive } from "../../shared/mimic.mjs";
 import { OpenAiResponsesClient } from "../../shared/openai-client.mjs";
-import { isMimicTargetRecentlyActive } from "../../shared/mimic.mjs";
-import { getDataDir, isOpenAiBackend, loadConfig, saveConfig, matchesBotWakeName, resolveOneBotConnection } from "../../shared/config.mjs";
-import { truncateText as safeTruncate } from "../../shared/md-to-plain.mjs";
+import { extractAngleTagsOutsideCode } from "../../shared/code-spans.mjs";
+import * as configMod from "../../shared/config.mjs";
+import { botTempDir, getDataDir, isOpenAiBackend, loadConfig, matchesBotWakeName, saveConfig, resolveOneBotConnection } from "../../shared/config.mjs";
 import {
   appendChatLog,
-  clearChatSessionSeenState,
-  getDb,
+  getActiveBotId,
+  getChatRevision,
+  getRecallRevision,
+  recordRecallLog,
+  recordMemoryTrace,
+  getMemoryChanges,
+  isNoMemoryUser,
   retireChatSession,
   estimateTokensRough,
   forgetMemoriesByQuery,
-  getAffinity,
-  getChatRevision,
-  recordRecallLog,
-  isNoMemoryUser,
   getAppMeta,
+  getAffinity,
+  getDb,
   getChatSession,
-  getRecentChatLog,
   getUserProfile,
   invalidateBotGroupReply,
   listChatParticipantIds,
   listUserProfiles,
-  parseMemoryCommand,
   purgeChatLogMessages,
   recordBotGroupReply,
   recordTokenUsage,
-  saveChatSessionSeenState,
   saveMemory,
-  listChatSessions,
   setAffinity,
   setAppMeta,
   setNoMemoryUser,
   touchMemories,
   upsertChatSession,
-  warmMemoryIndex,
   getLastChatContextTokens as getTrackedChatContextTokens,
   saveChatContextTokens,
 } from "../../shared/memory.mjs";
@@ -60,6 +60,14 @@ import {
 } from "../../shared/onebot.mjs";
 import { checkTargetAllowed, sendFormattedQQMessage, stripInlineMemoryTags } from "../../shared/outbound.mjs";
 import { createAffinityEvidence, quoteAuthorRows, sentAddresses } from "./lib/affinity-evidence.mjs";
+import { createMemoryToolBridge } from "./lib/memory-tool-bridge.mjs";
+import { toOpenAiMemoryFunctionTools } from "../../shared/memory-tool-schemas.mjs";
+import { createWsLivenessMonitor } from "./lib/ws-liveness.mjs";
+import {
+  commitLayer2CueExposure,
+  releaseLayer2EventReservation,
+  reserveLayer2Event,
+} from "../../shared/memory-layer2-cues.mjs";
 import { memoryScopeAllowed, memoryUserAllowed, memoryExcludedIds, mixedProfileEvidence } from "../../shared/memory-access.mjs";
 import { stripAffinityTags, normalizeAffinity } from "../../shared/memory-v2-helpers.mjs";
 import { inSavepoint } from "../../shared/sqlite-helpers.mjs";
@@ -67,17 +75,18 @@ import {
   fetchOpenMeteoWeather,
 } from "../../shared/local-extras.mjs";
 import { extractStickerSegmentsFromEvent, pickStickerByTag, preserveReplyStickers, stealStickerFromUrl, stealStickerSegment } from "../../shared/stickers.mjs";
+import { DRAW_LOG_PATH, parseDrawSpec, spawnDetachedDrawProcess } from "../../shared/gen-image.mjs";
 import { getPersona } from "../../shared/personas.mjs";
 import {
-  blockUser,
   checkInboundSafety,
+  getBlockedUserEntry,
   isBlockedUser,
 } from "../../shared/safety-guard.mjs";
 import { getCatWorkspaceDir, syncCatWorkspace } from "../../shared/workspace.mjs";
-import { ensureSharedMlDaemon } from "../../shared/local-vector.mjs";
 import { evaluateSmartDebounceDelay } from "../../shared/smart-debounce.mjs";
 import { createGatewayReports } from "./lib/reports.mjs";
 import { createOwnerSlashCommandHandler } from "./lib/commands.mjs";
+import { createExplicitMemoryCommandHandler, isCatgirlPersona } from "./lib/memory-commands.mjs";
 import { createContextPromptBuilder } from "./lib/context-prompt.mjs";
 import { createThinkingRouter } from "./lib/router.mjs";
 import { createScheduledTasks } from "./lib/tasks.mjs";
@@ -92,20 +101,24 @@ import {
   getTierRank,
 } from "./lib/task-dedup.mjs";
 import {
-  evaluateSessionRotation, idleAtWake, responseIdleReason,
+  evaluateSessionRotation,
+  idleAtWake,
+  responseIdleReason,
+  resolveChatIdleMs,
+  chatIdleReason,
   PRIVATE_FAT_CTX_TOKENS,
   PRIVATE_HARD_MAX_TURNS,
 } from "./lib/session-rotation.mjs";
 import { rotationScope } from "../../shared/rotation-memory.mjs";
 import { createSessionReset, rememberLiveTurn } from "./lib/session-reset.mjs";
 import { createIdleRotation } from "./lib/idle-rotation.mjs";
+import { buildDrawCliArgs, createRecentChatImageStore } from "./lib/draw-refs.mjs";
 
 const execFileAsync = promisify(execFile);
 const __gatewayDir = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.resolve(__gatewayDir, "..", "..");
 
-let ownerAcpClient = null;
-let chatAcpClient = null;
+let openAiClient = null;
 function resolveAgyBinary() {
   const fromEnv = (process.env.HEPCAT_AGY_BIN || "").trim();
   if (fromEnv) return fromEnv;
@@ -119,77 +132,39 @@ function resolveAgyBinary() {
   return "agy";
 }
 
-let openAiClient = null;
-
-function isAcpBackend(cfg = null) {
-  if (isOpenAiBackend(cfg)) return true;
-  const envMode = (process.env.HEPCAT_BACKEND || "").trim().toLowerCase();
-  if (envMode === "acp") return true;
-  if (envMode === "agentapi") return false;
-  const cfgMode = String(cfg?.agentBackend || "auto").trim().toLowerCase();
-  if (cfgMode === "acp") return true;
-  if (cfgMode === "agentapi") return false;
-  if (process.platform !== "win32" && !(process.env.ANTIGRAVITY_AGENTAPI_EXE || "").trim()) {
-    const bin = resolveAgyBinary();
-    if (bin !== "agy" && fs.existsSync(bin)) return true;
+function getOpenAiClient() {
+  if (!openAiClient) {
+    openAiClient = new OpenAiResponsesClient({ log });
   }
-  return false;
-}
-
-function resolveAcpAddDirs() {
-  const raw = String(process.env.HEPCAT_ACP_ADD_DIRS || "").trim();
-  if (!raw) return ["/"];
-  return raw.split(path.delimiter).map((s) => s.trim()).filter(Boolean);
-}
-
-function getAcpClient({ isOwnerPrivate = false } = {}) {
-  if (isOpenAiBackend(loadConfig())) {
-    if (!openAiClient) {
-      openAiClient = new OpenAiResponsesClient({ log });
-    }
-    return openAiClient;
-  }
-  if (isOwnerPrivate) {
-    if (!ownerAcpClient) {
-      ownerAcpClient = new AcpClient({
-        bin: resolveAgyBinary(),
-        agent: process.env.HEPCAT_ACP_OWNER_AGENT || "hepcat-owner",
-        cwd: getCatWorkspaceDir(),
-        addDirs: resolveAcpAddDirs(),
-        log,
-      });
-    }
-    return ownerAcpClient;
-  }
-  if (!chatAcpClient) {
-    chatAcpClient = new AcpClient({
-      bin: resolveAgyBinary(),
-      agent: process.env.HEPCAT_ACP_AGENT || "hepcat-chat",
-      cwd: getCatWorkspaceDir(),
-      addDirs: [],
-      log,
-    });
-  }
-  return chatAcpClient;
-}
-
-function buildAcpMcpServers({ isOwnerPrivate = false } = {}) {
-  if (process.env.HEPCAT_ACP_ENABLE_MCP !== "1") return [];
-  if (!isOwnerPrivate) return [];
-  if (process.env.HEPCAT_ACP_DISABLE_MCP === "1") return [];
-  const serverScript = path.join(PLUGIN_ROOT, "mcp", "server.mjs");
-  if (!fs.existsSync(serverScript)) return [];
-  return [
-    {
-      name: "hepcat-chat",
-      command: process.execPath,
-      args: [serverScript, "--mode=chat"],
-      env: [{ name: "HEPCAT_DATA_DIR", value: getDataDir() }],
-    },
-  ];
+  return openAiClient;
 }
 
 const DRAW_DAILY_LIMIT = 3;
+function recordToolDisclosureIntoActiveTurn({ chatKey = "", userIds = [], scopes = [] } = {}) {
+  const key = String(chatKey || "").trim();
+  if (!key || key.endsWith(":work")) return;
+  const cleanIds = (Array.isArray(userIds) ? userIds : []).map((u) => String(u || "").trim()).filter(Boolean);
+  const cleanScopes = (Array.isArray(scopes) ? scopes : []).map((s) => String(s || "").trim()).filter(Boolean);
+  if (!cleanIds.length && !cleanScopes.length) return;
+  const run = typeof activeChatRuns !== "undefined" ? activeChatRuns.get(key) : null;
+  if (run) {
+    run.promptSources ??= { ids: [], scopes: [] };
+    const idSet = new Set(run.promptSources.ids || []);
+    const scopeSet = new Set(run.promptSources.scopes || []);
+    for (const uid of cleanIds) idSet.add(uid);
+    for (const sc of cleanScopes) scopeSet.add(sc);
+    run.promptSources.ids = [...idSet];
+    run.promptSources.scopes = [...scopeSet];
+  }
+  const live = typeof liveChatSessions !== "undefined" ? liveChatSessions.get(key) : null;
+  if (live && (!run?.convId || live.id === run.convId)) {
+    live.speakers ??= new Set();
+    live.sourceScopes ??= new Set();
+    for (const uid of cleanIds) live.speakers.add(uid);
+    for (const sc of cleanScopes) live.sourceScopes.add(sc);
+  }
+}
+const memoryToolBridge = createMemoryToolBridge({ log, onToolDisclosure: recordToolDisclosureIntoActiveTurn });
 const DEFAULT_DRAW_REF = "/root/.hepcat-bot/data/refs/gemini-zipzippipe.jpg";
 const TIER_CONTEXT_TTL_MS = 15 * 60 * 1000;
 const BIG_CTX_HINT_COOLDOWN_MS = 30 * 60 * 1000;
@@ -250,34 +225,70 @@ function resolveReactionEmojiId(raw) {
   return REACTION_EMOJI_MAP[key] || REACTION_EMOJI_MAP[key.replace(/\uFE0F/g, "")] || "";
 }
 
-function triggerBackgroundDraw(drawSpec, targetType, targetId) {
-  let prompt = String(drawSpec || "").trim();
-  let useRef = false;
-  if (/^ref\|/i.test(prompt)) {
-    useRef = true;
-    prompt = prompt.replace(/^ref\|/i, "").trim();
+const drawImageStore = createRecentChatImageStore({
+  isRecalled: (msgId) => isMessageRecalled(msgId),
+  isScopeAllowed: (key) => memoryScopeAllowed(key),
+  isExcluded: (uid) => memoryExcludedIds().has(String(uid || "")),
+  isBlocked: (uid) => isBlockedUser(uid, { fresh: true }),
+  getBlockedEntry: (uid) => getBlockedUserEntry(uid, { fresh: true }),
+  isExplicitNoMemory: (uid) => Boolean(getDb().prepare("SELECT 1 FROM no_memory_users WHERE user_id = ? LIMIT 1").get(String(uid || ""))),
+});
+
+function rememberTurnChatImages(chatKey, imagePaths, imageMeta, relayTarget, isOwnerWorkMode, hasInboundImages = false) {
+  const sourceItems = Array.isArray(imageMeta) && imageMeta.length > 0 ? imageMeta : imagePaths;
+  const hadExplicitImages = Boolean(hasInboundImages)
+    || (Array.isArray(imagePaths) && imagePaths.length > 0)
+    || (Array.isArray(imageMeta) && imageMeta.length > 0);
+  const fallbackSenderIds = (relayTarget?.batchItems || []).map((m) => m?.senderId);
+  const fallbackMsgIds = (relayTarget?.batchItems || []).flatMap((m) => [m?.messageId, m?.replyToId]);
+  return drawImageStore.record(chatKey, sourceItems, {
+    isOwnerWorkMode,
+    hadExplicitImages,
+    fallbackSenderIds,
+    fallbackMsgIds,
+  });
+}
+
+function resolveChatDrawRefImages(chatKey, turnState, cfg) {
+  try { getDb(); } catch { return []; }
+  return drawImageStore.resolveForDraw(chatKey, turnState, {
+    ownerQQ: cfg?.ownerQQ || "",
+  });
+}
+
+function triggerBackgroundDraw(drawSpec, targetType, targetId, opts = {}) {
+  const built = buildDrawCliArgs(drawSpec, {
+    targetType,
+    targetId,
+    defaultSelfRef: DEFAULT_DRAW_REF,
+    chatImages: opts?.chatImages || [],
+    skipStartSticker: Boolean(opts?.skipStartSticker),
+    includeBg: false,
+  });
+  if (!built) return false;
+  const { cliArgs, parsed, safeChatRefs } = built;
+  const scriptPath = fs.existsSync("/opt/hepcat-bot/shared/gen-image.mjs")
+    ? "/opt/hepcat-bot/shared/gen-image.mjs"
+    : path.join(PLUGIN_ROOT, "shared", "gen-image.mjs");
+  const launched = spawnDetachedDrawProcess(scriptPath, cliArgs, {
+    logPath: DRAW_LOG_PATH,
+    onError: (err) => log("Background gen-image error:", err?.message || String(err)),
+  });
+  if (!launched.ok) {
+    log(`Failed to spawn gen-image (${launched.stage}):`, launched.error?.message || String(launched.error));
+    return false;
   }
-  if (!prompt || /^(?:英文画面描述|\.\.\.)$/.test(prompt)) return;
-  const cliArgs = ["--bg", prompt];
-  if (useRef) cliArgs.push("--ref", DEFAULT_DRAW_REF);
-  cliArgs.push(targetType === "group" ? "--send-group" : "--send-private", String(targetId));
-  try {
-    const child = spawn(process.execPath, ["/opt/hepcat-bot/shared/gen-image.mjs", ...cliArgs], { detached: true, stdio: "ignore" });
-    child.on("error", (err) => {
-      log("Background gen-image error:", err?.message || String(err));
-    });
-    child.unref();
-    log(`Triggered background draw (${targetType}:${targetId}, ref=${useRef}): ${prompt.slice(0, 80)}`);
-  } catch (err) {
-    log("Failed to spawn gen-image:", err?.message || String(err));
-  }
+  log(`Triggered background draw (${targetType}:${targetId}, pid=${launched.pid}, ref=${parsed.useRef}, img=${parsed.useImg}, chatRefs=${safeChatRefs.length}): ${parsed.prompt.slice(0, 80)}`);
+  return true;
 }
 const MAX_RECENT_CONTEXT_LINES = 5;
 const MAX_GROUP_BATCH_ITEMS = 6;
 const MAX_MSG_CHARS = 120;
 const MAX_DIRECT_MSG_CHARS = 400;
 const MAX_MEMORIES_PER_TURN = 3;
-const NO_REPLY_STICKER_PATH = "";
+const NO_REPLY_STICKER_PATH = fs.existsSync("/root/.hepcat-bot/data/stickers/no-reply-eat-melon.gif")
+  ? "/root/.hepcat-bot/data/stickers/no-reply-eat-melon.gif"
+  : "/root/.hepcat-bot/data/stickers/no-reply-eat-melon.png";
 const NO_REPLY_STICKER_COOLDOWN_MS = 30 * 60 * 1000;
 const DEFAULT_TURN_TIMEOUT_MS = 90000;
 const OWNER_MSG_CHARS = 4000;
@@ -330,9 +341,34 @@ function isIgnoredBotSender(senderId, cfg) {
   return cfg.ignoredBotIds.some((x) => String(x || "").trim() === sid);
 }
 
+function pruneGroupPingPongState(st, now) {
+  for (const [pid, until] of st.peerCooldowns.entries()) {
+    if (until <= now) st.peerCooldowns.delete(pid);
+  }
+  for (const [pid, info] of st.peerStreaks.entries()) {
+    if (!info || now - info.lastAt > PING_PONG_WINDOW_MS) st.peerStreaks.delete(pid);
+  }
+  if (st.nonOwnerReplyTimes.length > 0) {
+    st.nonOwnerReplyTimes = st.nonOwnerReplyTimes.filter((t) => now - t <= PING_PONG_WINDOW_MS);
+  }
+  if (st.groupCooldownUntil > 0 && st.groupCooldownUntil <= now) {
+    st.groupCooldownUntil = 0;
+  }
+}
+
 function getGroupPingPongState(groupId) {
   let st = groupPingPongGuard.get(groupId);
   if (!st) {
+    if (groupPingPongGuard.size > 200) {
+      const now = Date.now();
+      for (const [gid, entry] of groupPingPongGuard.entries()) {
+        pruneGroupPingPongState(entry, now);
+        if (entry.peerCooldowns.size === 0 && entry.peerStreaks.size === 0
+            && entry.nonOwnerReplyTimes.length === 0 && entry.groupCooldownUntil <= now) {
+          groupPingPongGuard.delete(gid);
+        }
+      }
+    }
     st = { peerStreaks: new Map(), peerCooldowns: new Map(), nonOwnerReplyTimes: [], groupCooldownUntil: 0 };
     groupPingPongGuard.set(groupId, st);
   }
@@ -344,6 +380,7 @@ function checkGroupPingPongGuard(groupId, trimmedItems, cfg) {
   const hasOwner = Boolean(ownerId && trimmedItems.some((m) => String(m.senderId || "") === ownerId));
   const st = getGroupPingPongState(groupId);
   const now = Date.now();
+  pruneGroupPingPongState(st, now);
   if (hasOwner) {
     st.groupCooldownUntil = 0;
     st.nonOwnerReplyTimes = [];
@@ -355,7 +392,7 @@ function checkGroupPingPongGuard(groupId, trimmedItems, cfg) {
   if (st.groupCooldownUntil > now) {
     return { blocked: true, reason: "group_burst_cooldown", remainSec: Math.ceil((st.groupCooldownUntil - now) / 1000) };
   }
-  const activeItems = trimmedItems.filter((m) => m.mentionedSelf || m.repliedToBot || matchesBotWakeName(m.text, cfg));
+  const activeItems = trimmedItems.filter((m) => m.mentionedSelf || m.repliedToBot || chimeEngine.isValidNameMention(groupId, [m], cfg));
   const checkItems = activeItems.length > 0 ? activeItems : trimmedItems;
   const senderIds = [...new Set(checkItems.map((m) => String(m.senderId || "")).filter(Boolean))];
   if (senderIds.length === 1) {
@@ -373,6 +410,7 @@ function recordGroupPingPongReply(groupId, trimmedItems, cfg) {
   const hasOwner = Boolean(ownerId && trimmedItems.some((m) => String(m.senderId || "") === ownerId));
   const st = getGroupPingPongState(groupId);
   const now = Date.now();
+  pruneGroupPingPongState(st, now);
   if (hasOwner) {
     st.peerStreaks.clear();
     st.groupCooldownUntil = 0;
@@ -380,7 +418,6 @@ function recordGroupPingPongReply(groupId, trimmedItems, cfg) {
     return false;
   }
   let tripped = false;
-  st.nonOwnerReplyTimes = st.nonOwnerReplyTimes.filter((t) => now - t <= PING_PONG_WINDOW_MS);
   st.nonOwnerReplyTimes.push(now);
   if (st.nonOwnerReplyTimes.length >= PING_PONG_GROUP_BURST_MAX) {
     st.groupCooldownUntil = now + PING_PONG_GROUP_COOLDOWN_MS;
@@ -388,7 +425,7 @@ function recordGroupPingPongReply(groupId, trimmedItems, cfg) {
     log(`Group ${groupId} ping-pong circuit breaker tripped (group burst >= ${PING_PONG_GROUP_BURST_MAX} in ${PING_PONG_WINDOW_MS / 1000}s, cooldown ${PING_PONG_GROUP_COOLDOWN_MS / 1000}s)`);
     tripped = true;
   }
-  const activeItems = trimmedItems.filter((m) => m.mentionedSelf || m.repliedToBot || matchesBotWakeName(m.text, cfg));
+  const activeItems = trimmedItems.filter((m) => m.mentionedSelf || m.repliedToBot || chimeEngine.isValidNameMention(groupId, [m], cfg));
   const checkItems = activeItems.length > 0 ? activeItems : trimmedItems;
   const senderIds = [...new Set(checkItems.map((m) => String(m.senderId || "")).filter(Boolean))];
   if (senderIds.length === 1) {
@@ -407,6 +444,7 @@ function recordGroupPingPongReply(groupId, trimmedItems, cfg) {
   return tripped;
 }
 const groupNoReplyStickerAt = new Map(); // groupId -> lastSentMs
+const liveChatSessions = new Map(); // Only sessions committed by this process.
 const GATEWAY_STARTED_TIME_STR = new Date().toTimeString().slice(0, 8);
 const restartNotifiedChats = new Set(); // chatKey -> notified once after this gateway startup
 // A single maintenance restart can suppress the QQ notification. Do not
@@ -552,14 +590,14 @@ function getOwnerPrivateMode(senderId) {
   return ownerPrivateMode.get(String(senderId)) || "chat";
 }
 
-function getOwnerPrivateChatKey(senderId, isOwner) {
+function getOwnerPrivateChatKey(senderId, isOwner = true) {
   const sid = String(senderId);
-  if (isOwner && getOwnerPrivateMode(sid) === "work") {
-    return `private:${sid}:work`;
+  if (isOwner !== false) {
+    const mode = getOwnerPrivateMode(sid);
+    if (mode === "work") return `private:${sid}:work`;
   }
   return `private:${sid}`;
 }
-const liveChatSessions = new Map(); // Accepted turns in this process only.
 const chatQueues = new Map();
 const chatAbortGen = new Map();
 const convSeenLogIds = new Map(); // convId -> Set<chat_log.id>
@@ -567,51 +605,7 @@ const convSeenMemIds = new Map(); // convId -> Set<memories.id>
 const convSeenProfiles = new Map(); // convId -> Map<uid, profileText>
 const convSeenExtras = new Map(); // convId -> Map<extraKey, line>
 
-function hydrateSeenStateForConv(convId, seenState) {
-  if (!convId || !seenState || typeof seenState !== "object") return false;
-  if (convSeenLogIds.has(convId) || convSeenMemIds.has(convId) || convSeenProfiles.has(convId) || convSeenExtras.has(convId)) {
-    return false;
-  }
-  if (Array.isArray(seenState.logIds) && seenState.logIds.length > 0) {
-    convSeenLogIds.set(convId, new Set(seenState.logIds.map((v) => Number(v)).filter((v) => Number.isFinite(v) && v > 0)));
-  }
-  if (Array.isArray(seenState.memIds) && seenState.memIds.length > 0) {
-    convSeenMemIds.set(convId, new Set(seenState.memIds.map((v) => Number(v)).filter((v) => Number.isFinite(v) && v > 0)));
-  }
-  if (Array.isArray(seenState.profiles) && seenState.profiles.length > 0) {
-    const pm = new Map();
-    for (const pair of seenState.profiles) {
-      if (Array.isArray(pair) && pair.length >= 2 && pair[0] && typeof pair[1] === "string") {
-        pm.set(String(pair[0]), pair[1]);
-      }
-    }
-    if (pm.size > 0) convSeenProfiles.set(convId, pm);
-  }
-  if (Array.isArray(seenState.extras) && seenState.extras.length > 0) {
-    const em = new Map();
-    for (const pair of seenState.extras) {
-      if (Array.isArray(pair) && pair.length >= 2 && pair[0] && typeof pair[1] === "string") {
-        em.set(String(pair[0]), pair[1]);
-      }
-    }
-    if (em.size > 0) convSeenExtras.set(convId, em);
-  }
-  return true;
-}
 
-function persistSeenStateForConv(chatKey, convId) {
-  if (!chatKey || !convId) return;
-  const logSet = convSeenLogIds.get(convId);
-  const memSet = convSeenMemIds.get(convId);
-  const profMap = convSeenProfiles.get(convId);
-  const extraMap = convSeenExtras.get(convId);
-  saveChatSessionSeenState(chatKey, convId, {
-    logIds: logSet ? [...logSet].slice(-80) : [],
-    memIds: memSet ? [...memSet].slice(-120) : [],
-    profiles: profMap ? [...profMap.entries()].slice(-40) : [],
-    extras: extraMap ? [...extraMap.entries()].slice(-12) : [],
-  });
-}
 
 const {
   getSeenSet,
@@ -627,8 +621,8 @@ const {
   buildBridgePrompt,
 } = createContextPromptBuilder({
   getSelfId: () => selfId,
-  isAcpBackend,
   resolveContextBudgets,
+  isValidNameMention: (...args) => chimeEngine.isValidNameMention(...args),
   convSeenLogIds,
   convSeenMemIds,
   convSeenProfiles,
@@ -645,6 +639,7 @@ const chimeEngine = createGroupChimeEngine({
   getUserProfile,
   listUserProfiles,
   isNoiseOnlyMessage,
+  embedTextFn: null,
 });
 const affinityEvidence = createAffinityEvidence({getSelfId: () => selfId, chimeEngine, isMessageRecalled});
 const groupChimeInState = {
@@ -700,11 +695,15 @@ function cancelActiveChatTurn(chatKey, reason = "recall") {
   if (!runningInfo) return false;
   runningInfo.aborted = true;
   recentCompletedPrivateTasks.delete(chatKey);
+  drawImageStore.clear(chatKey);
   const cancelIds = new Set([runningInfo.convId, getChatSession(chatKey)?.conversationId].filter(Boolean));
   for (const cid of cancelIds) {
     openAiClient?.cancelTurn?.(cid);
-    ownerAcpClient?.cancelTurn?.(cid);
-    chatAcpClient?.cancelTurn?.(cid);
+  }
+  if (runningInfo.bgCancel) {
+    try { runningInfo.bgCancel(); } catch {}
+  } else if (runningInfo.bgConvId) {
+    runningInfo.bgClient?.cancelTurn?.(runningInfo.bgConvId);
   }
   log(`Cancelled in-flight turn for ${chatKey} (${reason})`);
   return true;
@@ -746,6 +745,8 @@ function handleInboundMessageRecall({ targetType, targetId, messageId }) {
           log(`Private recall purged log ${ck} msg=${msgId} (logs=${purged})`);
         }
       } catch {}
+    }
+    for (const ck of candidateKeys) {
       const runInfo = activeChatRuns.get(ck);
       if (runInfo?.triggerMsgIds?.has(msgId)) {
         runInfo.triggerMsgIds.delete(msgId);
@@ -753,6 +754,7 @@ function handleInboundMessageRecall({ targetType, targetId, messageId }) {
           cancelActiveChatTurn(ck, `friend_recall msg=${msgId}`);
         }
       }
+      drawImageStore.onRecall(ck, msgId);
     }
     return;
   }
@@ -792,6 +794,7 @@ function handleInboundMessageRecall({ targetType, targetId, messageId }) {
         cancelActiveChatTurn(rKey, `group_recall msg=${msgId}`);
       }
     }
+    drawImageStore.onRecall(rKey, msgId);
   }
 }
 
@@ -800,6 +803,7 @@ function abortChatInFlight(chatKey, keepRotation = null) {
   const runningInfo = activeChatRuns.get(chatKey);
   if (runningInfo && (!keepRotation || runningInfo.rotation !== keepRotation)) runningInfo.aborted = true;
   recentCompletedPrivateTasks.delete(chatKey);
+  drawImageStore.clear(chatKey);
 }
 
 function enqueueChat(chatKey, fn) {
@@ -840,77 +844,8 @@ function enqueueChat(chatKey, fn) {
   return next;
 }
 
-function getTranscriptPath(convId) {
-  return path.join(os.homedir(), ".gemini", "antigravity", "brain", String(convId), ".system_generated", "logs", "transcript.jsonl");
-}
-
-function readTranscriptSteps(convId) {
-  const p = getTranscriptPath(convId);
-  if (!fs.existsSync(p)) return [];
-  try {
-    const raw = fs.readFileSync(p, "utf8");
-    const out = [];
-    for (const line of raw.split("\n")) {
-      const t = line.trim();
-      if (!t) continue;
-      try { out.push(JSON.parse(t)); } catch {}
-    }
-    return out;
-  } catch {
-    return [];
-  }
-}
-
-function getTranscriptMaxStep(convId) {
-  const steps = readTranscriptSteps(convId);
-  if (steps.length === 0) return -1;
-  return steps.reduce((mx, s) => Math.max(mx, Number(s.step_index) ?? -1), -1);
-}
-
-async function waitForAssistantReply(convId, afterStepIndex, timeoutMs = 90000, isAborted = null) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (isAborted && isAborted()) {
-      return { text: "", alreadySentViaTool: false, aborted: true };
-    }
-    const steps = readTranscriptSteps(convId);
-    const newer = steps.filter((s) => Number(s.step_index) > afterStepIndex);
-    let alreadySentViaTool = false;
-    for (const s of newer) {
-      if (s.type === "PLANNER_RESPONSE" && Array.isArray(s.tool_calls)) {
-        for (const tc of s.tool_calls) {
-          const n = String(tc?.name || "");
-          const a = JSON.stringify(tc?.args || "");
-          if (n.includes("qq_send_message") || a.includes("qq_send_message")) {
-            alreadySentViaTool = true;
-          }
-        }
-      }
-    }
-    for (let i = newer.length - 1; i >= 0; i--) {
-      const s = newer[i];
-      if (s.type === "PLANNER_RESPONSE" && s.status === "DONE" && (!Array.isArray(s.tool_calls) || s.tool_calls.length === 0)) {
-        return { text: String(s.content || "").trim(), alreadySentViaTool };
-      }
-    }
-    await new Promise((r) => setTimeout(r, 400));
-  }
-  return { text: "", alreadySentViaTool: false, timedOut: true };
-}
-
 function formatLogTimestamp() {
-  const map = {};
-  for (const p of new Intl.DateTimeFormat("zh-CN", {
-    timeZone: "Asia/Shanghai",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hour12: false,
-  }).formatToParts(new Date())) {
-    map[p.type] = p.value;
-  }
+  const map = shanghaiParts(new Date());
   return `${map.month}-${map.day} ${map.hour}:${map.minute}:${map.second}`;
 }
 
@@ -920,67 +855,37 @@ function log(msg, extra = "") {
   console.log(line);
 }
 
-function parseConversationId(stdout) {
-  const text = String(stdout || "").trim();
-  if (!text) return null;
-  try {
-    const parsed = JSON.parse(text);
-    const id = parsed?.conversationId || parsed?.conversation_id || parsed?.id || parsed?.conversation?.id;
-    if (typeof id === "string" && id.trim()) return id.trim();
-  } catch {
-    // Not JSON
-  }
-  const match = text.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
-  return match ? match[0] : null;
-}
-
-function resolveAgentApiRunner() {
-  const fromEnv = (process.env.ANTIGRAVITY_AGENTAPI_EXE || "").trim();
-  if (fromEnv && fs.existsSync(fromEnv)) {
-    return { bin: fromEnv, prefix: ["agentapi"], shell: false };
-  }
-  if (process.platform === "win32") {
-    const localApp = process.env.LOCALAPPDATA || path.join(process.env.USERPROFILE || "", "AppData", "Local");
-    const lsExe = path.join(localApp, "Programs", "antigravity", "resources", "bin", "language_server.exe");
-    if (fs.existsSync(lsExe)) {
-      return { bin: lsExe, prefix: ["agentapi"], shell: false };
-    }
-    return { bin: "agentapi.bat", prefix: [], shell: true };
-  }
-  return { bin: "agentapi", prefix: [], shell: false };
-}
-
-async function runAgentApi(args) {
-  const runner = resolveAgentApiRunner();
-  const { stdout, stderr } = await execFileAsync(runner.bin, [...runner.prefix, ...args], {
-    cwd: getCatWorkspaceDir(),
-    timeout: 30000,
-    windowsHide: true,
-    shell: runner.shell,
-    maxBuffer: 1024 * 1024,
-  });
-  return { stdout: String(stdout || ""), stderr: String(stderr || "") };
-}
-
 function computePersonaStamp(persona) {
   const id = persona?.id || "default";
   const hash = crypto.createHash("md5").update(String(persona?.body || "")).digest("hex").slice(0, 8);
   return `${id}:${hash}`;
 }
 
-// ACP can restore the exact old conversation after a process restart. Bind
-// that history to the account, worker, current access policy and revision.
-// Responses rebuilds each turn from the ledger and keeps its existing key.
-function acpPersonaStamp(cfg,persona,key,revision,ownerWorker) {
-  const work = key.endsWith(":work");
-  const policy = work ? "work-only-v1" : [
-    revision, Boolean(cfg.allowPrivateNonOwner), Boolean(cfg.allowAllGroups),
-    (cfg.allowedGroups || []).map(String).sort(), (cfg.memoryLeftGroups || []).map(String).sort(),
-    [...memoryExcludedIds()].sort(),
-  ];
-  const binding = [cfg.botQQ || selfId, cfg.ownerQQ, key, ownerWorker, policy];
-  const stamp = crypto.createHash("sha256").update(JSON.stringify(binding)).digest("hex").slice(0,16);
+function chatPersonaStamp(cfg, persona, revision, work, style) {
+  // Invalidate an older work session once. Its history may contain social
+  // memory. Subsequent edits in normal chats must not interrupt coding.
+  const stamp = crypto.createHash("sha256").update(JSON.stringify([
+    cfg.botQQ || selfId, work ? "work-only-v1" : revision, work ? "work" : "chat", work ? "" : style,
+  ])).digest("hex").slice(0, 16);
   return computePersonaStamp(persona) + ":" + stamp;
+}
+
+function openAiSessionStamp(persona, revision = "", work = false) {
+  return `${computePersonaStamp(persona)}:${work ? "work" : String(revision || "")}`;
+}
+
+function isGroupWake(group, m, cfg) {
+  return m.mentionedSelf || m.repliedToBot || (m.replyToId && chimeEngine.isReplyToBot(group, m.replyToId))
+    || (!cfg.requireMentionInGroup && !isNoiseOnlyMessage(m.text))
+    || chimeEngine.isValidNameMention(group, [m], cfg);
+}
+
+function forgetSeenSets(id) {
+  convSeenLogIds.delete(id);
+  convSeenMemIds.delete(id);
+  forgetSeenMemory(id);
+  convSeenProfiles.delete(id);
+  convSeenExtras.delete(id);
 }
 
 // Revoke only the captured turn. A /reset owns the separate replay fence.
@@ -992,14 +897,10 @@ function releaseBoundSession(key, expected, bot) {
     clearTimeout(live.timer);
     liveChatSessions.delete(key);
   }
-  convSeenLogIds.delete(id);
-  convSeenMemIds.delete(id);
-  convSeenProfiles.delete(id);
-  convSeenExtras.delete(id);
+  forgetSeenSets(id);
+  drawImageStore.clear(key);
   const run = activeChatRuns.get(key);
-  const client = (run?.convId===id && run.client) || (live?.id === id && live.client)
-    || (isOpenAiBackend(loadConfig()) ? openAiClient :
-      key === "private:" + loadConfig().ownerQQ || key.endsWith(":work") ? ownerAcpClient : chatAcpClient);
+  const client = (run?.convId === id && run.client) || (live?.id === id && live.client) || openAiClient;
   client?.closeSession?.(id)?.catch(() => {});
   return true;
 }
@@ -1007,9 +908,10 @@ function releaseBoundSession(key, expected, bot) {
 // The normal access revision still protects each request. Also free revoked
 // sessions during the existing watchdog tick even if no new message arrives.
 function reapRevokedSessions(cfg) {
-  if (!liveChatSessions.size && !activeChatRuns.size) return;
+  if (!liveChatSessions.size && !activeChatRuns.size && !drawImageStore.size) return;
   getDb(); // Refresh the connection-local permission snapshot once per sweep.
   const denied = memoryExcludedIds();
+  drawImageStore.reap({ ownerQQ: cfg?.ownerQQ || "" });
   // A pending first turn has no committed live entry. A continuation may
   // also have looked up a different person for the first time this turn.
   for (const [key,run] of activeChatRuns) {
@@ -1049,54 +951,20 @@ function groupReplySources(key, bot, items, addressed) {
   return [...sources].map(String).filter(uid => /^[1-9]\d{4,14}$/.test(uid) && uid !== String(bot));
 }
 
-async function cleanupOldConversation(oldConvId) {
+async function cleanupOldConversation(oldConvId, { targetClient = null, skipCloseSession = false } = {}) {
   if (!oldConvId) return;
   const id = String(oldConvId).trim();
   if (!id) return;
-  convSeenLogIds.delete(id);
-  convSeenMemIds.delete(id);
-  if (openAiClient) {
-    openAiClient.closeSession(id).catch(() => {});
-  }
-  if (ownerAcpClient) {
-    ownerAcpClient.closeSession(id).catch(() => {});
-  }
-  if (chatAcpClient) {
-    chatAcpClient.closeSession(id).catch(() => {});
-  }
-  convSeenProfiles.delete(id);
-  convSeenExtras.delete(id);
-
-  if (isOpenAiBackend(loadConfig())) {
-    return;
-  }
-
-  // 1. Delete via Antigravity ConversationService HTTP API (best-effort)
-  const lsAddr = (process.env.ANTIGRAVITY_LS_ADDRESS || "").trim();
-  const csrf = (process.env.ANTIGRAVITY_CSRF_TOKEN || "").trim();
-  if (lsAddr) {
-    try {
-      const headers = {
-        "Content-Type": "application/json",
-        "Connect-Protocol-Version": "1",
-      };
-      if (csrf) headers["x-antigravity-csrf-token"] = csrf;
-      await fetch(`http://${lsAddr}/product.v1.ConversationService/DeleteConversation`, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({ conversationId: id }),
-        signal: AbortSignal.timeout(4000),
-      });
-    } catch {}
-  }
-
-  // 2. Remove local brain/<oldConvId> directory so disk doesn't accumulate stale QQ logs
-  try {
-    const brainDir = path.join(os.homedir(), ".gemini", "antigravity", "brain", id);
-    if (fs.existsSync(brainDir)) {
-      fs.rmSync(brainDir, { recursive: true, force: true });
+  forgetSeenSets(id);
+  // P1-3: Only await closeSession on the owning client (never spam all workers unawaited,
+  // and skip completely when background-usage.mjs already closed the session inside the worker gate!).
+  if (!skipCloseSession) {
+    if (targetClient) {
+      await targetClient.closeSession?.(id).catch(() => {});
+    } else if (openAiClient && (openAiClient.sessions?.has?.(id) || openAiClient.activeControllers?.has?.(id))) {
+      await openAiClient.closeSession?.(id).catch(() => {});
     }
-  } catch {}
+  }
 }
 
 function registerConversationScope(convId, isRestricted) {
@@ -1136,27 +1004,26 @@ function registerConversationScope(convId, isRestricted) {
 
 const manualTierLocks = createPersistedMap(
   "manual_tier_locks",
-  (_k, v) => Boolean(v && typeof v === "object" && /^(?:low|medium|high|xhigh)$/.test(String(v.tier || ""))),
-); // chatKey -> { tier: "low"|"medium"|"high"|"xhigh", lockedAt: number }
+  (_k, v) => Boolean(v && typeof v === "object" && /^(?:none|low|medium|high|xhigh|max)$/.test(String(v.tier || ""))),
+); // chatKey -> { tier: "none"|"low"|"medium"|"high"|"xhigh"|"max", lockedAt: number }
 const onceTierHints = new Map(); // chatKey -> { tier: "low"|"medium"|"high"|"xhigh", expiresAt: number }
 const lastRoutedTier = new Map(); // chatKey -> { tier, source, reason, model, at }
 const {
   applyTierToModelId,
   resolveChatModelId,
-  buildRouterRecentContext,
   isAutoRouterModel,
   resolveTurnModelWithRouter,
 } = createThinkingRouter({
-  getSelfId: () => selfId,
   manualTierLocks,
   onceTierHints,
   lastRoutedTier,
   log,
 });
 
-function isInternalAgentErrorReply(text) {
+function isInternalAgentErrorReply(text, work = false) {
   const s = String(text || "").trim();
   if (!s) return false;
+  if (work && /^(?:\[工作\]\s*)?(?:⚠️?\s*)?(?:failed to construct executor\b|failed to resolve components:\s*unknown component\b|unknown component:\s*tool .+?not found in registry)/i.test(s)) return true;
   if (/^(?:⚠|⚠️)\s*(?:agent executor error|error:|ACP|generating and executing)/i.test(s)) return true;
   if (/^agent executor error:/i.test(s)) return true;
   if (s.length <= 1500 && !/[\u4e00-\u9fff]/.test(s) && /A response attempt was blocked by content safety filters:/i.test(s)) return true;
@@ -1177,9 +1044,10 @@ async function forwardAgentErrorToOwner(cfg, {
 } = {}) {
   const ownerQQ = String(cfg?.ownerQQ || "").trim();
   if (!ownerQQ) return false;
+  if (chatKey.endsWith(":work") && (cfg.dryRun || cfg.paused || !/^private:\d{5,15}:work$/.test(chatKey))) return false;
   const conn = resolveOneBotConnection(cfg);
   const botUin = Number(selfId || cfg?.botQQ || ownerQQ) || 10000;
-  const botName = String(cfg?.botName || "Bot").trim();
+  const botName = String(cfg?.botName || "小基米").trim();
   const makeNode = (uin, name, text) => {
     const uid = Number(uin) || botUin;
     const nick = String(name || uid).trim();
@@ -1246,16 +1114,29 @@ async function forwardAgentErrorToOwner(cfg, {
   }
 }
 
-async function dispatchToAntigravity(chatKey, buildPromptFn, relayTarget = null, { isRestricted = false, isOwner = false, source = "chat", imagePaths = [], videoPaths = [], audioPaths = [], routeHint = null, taskFingerprint = "", ephemeral = false } = {}) {
+async function dispatchToAntigravity(chatKey, buildPromptFn, relayTarget = null, { isRestricted = false, isOwner = false, source = "chat", imagePaths = [], imageMeta = [], hasInboundImages = false, videoPaths = [], audioPaths = [], routeHint = null, taskFingerprint = "", ephemeral = false, modelOverride = "", useOwnerCodingAgent = null } = {}) {
   const myGen = getChatGen(chatKey);
   const admittedAt = pauseGeneration;
   return enqueueChat(chatKey, async () => {
     if (admittedAt !== pauseGeneration) return { replied:false, aborted:true };
     if (relayTarget?.memoryCurrent && !relayTarget.memoryCurrent(relayTarget.batchItems || [])) return {replied:false,aborted:true};
     const currentRunInfo = activeChatRuns.get(chatKey);
-    let initialRevision = getChatRevision(chatKey);
+    const cfg = loadConfig();
+    if (cfg.paused) return { replied:false, aborted:true };
+    const useOpenAi = isOpenAiBackend(cfg);
+    const isOwnerPrivate = Boolean(isOwner && !isRestricted && String(chatKey || "").startsWith("private:"));
+    const ownerQQ = String(cfg.ownerQQ || "").trim();
+    const isPrivateWorkMode = Boolean(
+      (relayTarget?.targetType === "private" && chatKey === `private:${relayTarget.targetId}:work`)
+      || (!relayTarget && /^private:\d{5,15}:work$/.test(String(chatKey || "")))
+    );
+    const isOwnerWorkMode = Boolean(isPrivateWorkMode && isOwnerPrivate && ownerQQ && chatKey === `private:${ownerQQ}:work`);
+    if (chatKey.endsWith(":work") && !isPrivateWorkMode) return { replied: false, aborted: true };
+    let initialRevision = isPrivateWorkMode ? "" : getChatRevision(chatKey);
     const isTurnAborted = () => getChatGen(chatKey) !== myGen || Boolean(currentRunInfo?.aborted)
-      || getChatRevision(chatKey) !== initialRevision;
+      || (typeof admittedAt === "number" && typeof pauseGeneration === "number" && admittedAt !== pauseGeneration)
+      || (relayTarget?.targetType === "group" && typeof isGroupMuted === "function" && isGroupMuted(relayTarget.targetId))
+      || (!isPrivateWorkMode && getChatRevision(chatKey) !== initialRevision);
     if (isTurnAborted()) return { replied: false, aborted: true };
     const triggerMsgIds = extractTriggerMessageIds(relayTarget?.batchItems, {
       isGroup: relayTarget?.targetType === "group",
@@ -1271,16 +1152,19 @@ async function dispatchToAntigravity(chatKey, buildPromptFn, relayTarget = null,
       if (currentRunInfo) currentRunInfo.triggerMsgIds = triggerMsgIds;
     }
     const turnStartedAt = Date.now();
-    const cfg = loadConfig();
-    if (cfg.paused) return { replied:false, aborted:true };
-    const isOwnerPrivate = Boolean(isOwner && !isRestricted && String(chatKey || "").startsWith("private:"));
+    const needHeavyOwnerAgent = false;
+    const ephemeralCodingEscalation = false;
     if (currentRunInfo) currentRunInfo.ownerWorker = isOwnerPrivate;
     const isProactive = source === "proactive";
     const scopeRestricted = !isOwnerPrivate;
-    const turnTimeoutMs = isOwnerPrivate ? OWNER_TURN_TIMEOUT_MS : DEFAULT_TURN_TIMEOUT_MS;
-    const { model, reasoningEffort = "" } = await resolveTurnModelWithRouter(cfg, chatKey, isOwnerPrivate, routeHint);
+    const turnTimeoutMs = (needHeavyOwnerAgent || (useOpenAi && isOwnerPrivate)) ? OWNER_TURN_TIMEOUT_MS : DEFAULT_TURN_TIMEOUT_MS;
+    const resolvedRoute = modelOverride
+      ? { model: modelOverride, reasoningEffort: "", routed: null }
+      : await resolveTurnModelWithRouter(cfg, chatKey, isOwnerPrivate, routeHint);
+    const { model, reasoningEffort = "" } = resolvedRoute;
+    if (isTurnAborted()) return { replied: false, aborted: true };
     const tier = reasoningEffort || extractTierFromModel(model)
-      || (isOpenAiBackend(cfg) && isAutoRouterModel(model,cfg) ? cfg.openaiReasoningEffort || "medium" : "");
+      || (useOpenAi && isAutoRouterModel(model, cfg) ? cfg.openaiReasoningEffort || "medium" : "");
     const tierRank = getTierRank(tier || model);
     if (isOwnerPrivate && taskFingerprint) {
       const queuedDedup = evaluatePrivateTaskDedup({
@@ -1294,6 +1178,11 @@ async function dispatchToAntigravity(chatKey, buildPromptFn, relayTarget = null,
         log(`Skipped duplicate queued private task for ${chatKey} (already finished ${agoSec}s ago at ${queuedDedup.lastCompleted.model})`);
         return { replied: false, deduplicated: true };
       }
+      // Once a deliberate higher-tier retry starts, its result supersedes
+      // the prior completion even if this attempt fails.
+      if (isOwnerWorkMode && recentCompletedPrivateTasks.get(chatKey)?.fingerprint === taskFingerprint) {
+        recentCompletedPrivateTasks.delete(chatKey);
+      }
       const runInfo = activeChatRuns.get(chatKey);
       if (runInfo) {
         runInfo.fingerprint = taskFingerprint;
@@ -1303,70 +1192,64 @@ async function dispatchToAntigravity(chatKey, buildPromptFn, relayTarget = null,
       }
     }
     const persona = getPersona(cfg.activePersona || "default");
-    if (!isOpenAiBackend(cfg)) {
-      try { syncCatWorkspace(persona); } catch {}
-    }
-    const useAcp = isAcpBackend(cfg);
-    const useOpenAi = isOpenAiBackend(cfg);
-    const statefulAcp = useAcp && !useOpenAi;
-    const personaStamp = statefulAcp
-      ? acpPersonaStamp(cfg,persona,chatKey,initialRevision,isOwnerPrivate)
-      : computePersonaStamp(persona);
-    const muted = statefulAcp && !chatKey.endsWith(":work")
-      && (relayTarget?.batchItems || []).some(item=>isNoMemoryUser(item.senderId));
-    const isEphemeralTurn = Boolean((ephemeral || muted) && useAcp);
+    const mutedParticipant = (relayTarget?.batchItems || []).some(item => isNoMemoryUser(item.senderId))
+      || (chatKey.startsWith("private:") && isNoMemoryUser(chatKey.split(":")[1]));
+    const stamp = () => openAiSessionStamp(persona, initialRevision, isPrivateWorkMode);
+    let personaStamp = stamp();
+    const isEphemeralTurn = Boolean(ephemeral);
     const existing = isEphemeralTurn ? null : getChatSession(chatKey);
 
     const existingPid = String(existing?.personaId || "");
-    const isLegacyNoHashSamePersona = Boolean(existingPid && !existingPid.includes(":") && existingPid === String(persona?.id || "default"));
-    const personaChanged = statefulAcp ? Boolean(existing?.conversationId && existingPid !== personaStamp)
-      : Boolean(existingPid && existingPid !== personaStamp && !isLegacyNoHashSamePersona);
-    const idleMs = useOpenAi && responseIdleReason(chatKey)
-      ? idleAtWake(chatKey, existing?.lastActiveAt, relayTarget?.batchItems, Date.now(),
+    const liveSession = liveChatSessions.get(chatKey);
+    const personaChanged = Boolean(existing?.conversationId && existingPid !== personaStamp);
+    const now = Date.now();
+    const wakeAt = isPrivateWorkMode ? now : Math.min(now, Number(relayTarget?.wakeAt) || now);
+    const idleMs = responseIdleReason(chatKey, cfg)
+      ? idleAtWake(chatKey, existing?.lastActiveAt, relayTarget?.batchItems, now,
           item => isGroupWake(chatKey.slice(6), item, cfg))
-      : existing?.lastActiveAt ? (Date.now() - existing.lastActiveAt) : 0;
+      : (existing?.lastActiveAt ? Math.max(0, wakeAt - existing.lastActiveAt) : 0);
     const lastCtxTokens = existing?.conversationId ? getTrackedChatContextTokens(chatKey) : 0;
     const { shouldRotate, reason: rotateReason } = isEphemeralTurn
       ? { shouldRotate: true, reason: "ephemeral_isolated" }
       : evaluateSessionRotation({
-          chatKey,
-          existing,
-          isOwnerPrivate,
-          idleMs,
-          lastCtxTokens,
-          personaChanged,
-          useAcp, useOpenAi,
-          cfg,
-        });
+        chatKey,
+        existing,
+        isOwnerPrivate,
+        idleMs,
+        lastCtxTokens,
+        personaChanged,
+        useAcp: false,
+        useOpenAi: true,
+        cfg,
+      });
+    let retired = false;
     if (!isEphemeralTurn && shouldRotate && existing?.conversationId) {
       log(`Rotating session for ${chatKey} (reason=${rotateReason}, turns=${existing.turnCount || 0}, ctx=${Math.round(lastCtxTokens / 1000)}k, idle=${Math.round(idleMs / 60000)}m)`);
-      // Finish the old session before building the next prompt. This never
-      // dispatches a visible reply and never touches the main turn counter.
-      if (useOpenAi) {
-        try {
-          if (rotateReason && rotateReason === responseIdleReason(chatKey)) {
-            await idleRotation.finish(chatKey, existing, cfg, {
-              batchItems: relayTarget?.batchItems || [],
-              onCommitted: () => { initialRevision = getChatRevision(chatKey); },
-            });
-          } else await rotate({
-            chatKey, existing, cfg, reason: rotateReason, model, client: getAcpClient({ isOwnerPrivate: false }),
+      try {
+        if (rotateReason && rotateReason === responseIdleReason(chatKey, cfg)) {
+          retired = Boolean(await idleRotation.finish(chatKey, existing, cfg, {
+            batchItems: relayTarget?.batchItems || [],
+            onCommitted: () => { initialRevision = getChatRevision(chatKey); personaStamp = stamp(); },
+          }));
+        } else {
+          await rotate({
+            chatKey, existing, cfg, reason: rotateReason, model, client: getOpenAiClient(),
             openai: true, batchItems: relayTarget?.batchItems || [], log,
             isAborted: () => getChatRevision(chatKey) !== initialRevision,
             onCommitted: () => {
-              // An accepted correction may itself invalidate the prior revision.
               initialRevision = getChatRevision(chatKey);
+              personaStamp = stamp();
             },
           });
-        } catch { log("Rotation memory unavailable for " + chatKey); }
-        if (isTurnAborted() || String(loadConfig().botQQ || "") !== String(cfg.botQQ || "")) return { replied:false, aborted:true };
-      }
+        }
+      } catch { log("Rotation memory unavailable for " + chatKey); }
+      if (isTurnAborted() || String(loadConfig().botQQ || "") !== String(cfg.botQQ || "")) return { replied:false, aborted:true };
     }
 
     let convId = null;
-    let prevMaxStep = -1;
     let sentPromptText = "";
     let pendingSeenLogIds = [];
+    let pendingEvidenceLogIds = [];
     let pendingSeenMemIds = [];
     let pendingSeenProfiles = [];
     let pendingSeenExtras = [];
@@ -1409,22 +1292,25 @@ async function dispatchToAntigravity(chatKey, buildPromptFn, relayTarget = null,
     const apiSteps = [];
     let silentApiTurn = true;
     const mediaSteps = [];
-    const onStepUsage = ({ usage, model, durationMs, webSearchCalls, estimateInput, estimateOutput, media }) => {
+    const onStepUsage = ({ usage, model: stepModel, durationMs, webSearchCalls, estimateInput, estimateOutput, media }) => {
       if (media) {
-        mediaSteps.push({ ...usage, model, ts:Date.now() });
+        mediaSteps.push({ ...usage, model: stepModel, ts: Date.now() });
         return;
       }
       const measured = usage || {
         inputTokens: estimateTokensRough(estimateInput),
         outputTokens: estimateTokensRough(estimateOutput),
       };
-      apiSteps.push({ ...measured, model, durationMs, webSearchCalls, estimated: !usage, ts: Date.now() });
+      apiSteps.push({ ...measured, model: stepModel, durationMs, webSearchCalls, estimated: !usage, ts: Date.now() });
     };
     let thinkingTimer = null;
+    const changesAtBuild = isOwnerWorkMode || isEphemeralTurn || useOpenAi ? [] : getMemoryChanges(chatKey);
     let sessionCommitted = false;
     let deliveredTask = null;
     const commitSeenAndSession = () => {
       if (!convId || isEphemeralTurn || sessionCommitted || isTurnAborted()) return;
+      // Persist lastActiveAt before arming the timer. Even a few milliseconds
+      // of skew could otherwise make an on-time callback look premature.
       if (pendingSessionUpdate) {
         if (!writeBoundTurn(() => upsertChatSession(
           chatKey,
@@ -1436,72 +1322,283 @@ async function dispatchToAntigravity(chatKey, buildPromptFn, relayTarget = null,
         pendingSessionUpdate = null;
       }
       sessionCommitted=true;
-      // A proactive reply must not move a human turn's deadline.
-      const previousLive = liveChatSessions.get(chatKey);
-      if (!isProactive || liveChatSessions.get(chatKey)?.id !== convId) {
-        rememberLiveTurn(liveChatSessions, chatKey, convId, {
-          cfg, client:currentRunInfo?.client, model:directReply?.effectiveModel || (directReply?.modelSwitchFailed ? "unknown" : model), revision:initialRevision,
-          batchItems:relayTarget?.batchItems, seenLogIds:pendingSeenLogIds,
-          eligible:useOpenAi && !isProactive,
-        });
-        if (useOpenAi && !isProactive && !cfg.dryRun && !cfg.paused) {
-          idleRotation.arm(chatKey, liveChatSessions.get(chatKey));
-        }
-      }
-      const live = liveChatSessions.get(chatKey);
-      if (live?.id === convId && !chatKey.endsWith(":work")) {
-        live.binding = getChatSession(chatKey);
-        live.speakers = previousLive?.id === convId ? previousLive.speakers || new Set() : new Set();
-        live.sourceScopes = previousLive?.id === convId ? previousLive.sourceScopes || new Set() : new Set();
-        for (const m of relayTarget?.batchItems || []) live.speakers.add(String(m.senderId));
-        // Access provenance is separate from the ACP deduplication state.
-        // Stateless Responses still needs new cards on later requests.
-        for (const uid of promptSources.ids) live.speakers.add(uid);
-        for (const scope of promptSources.scopes) live.sourceScopes.add(scope);
-      }
+      if (isPrivateWorkMode) return;
       if (useOpenAi) {
-        if (existing?.seenState) clearChatSessionSeenState(chatKey);
+        const previousLive = liveChatSessions.get(chatKey);
+        if (!isProactive || previousLive?.id !== convId) {
+          rememberLiveTurn(liveChatSessions, chatKey, convId, {
+            cfg, client: currentRunInfo?.client || openAiClient,
+            model: directReply?.effectiveModel || (directReply?.modelSwitchFailed ? "unknown" : model),
+            revision: initialRevision,
+            batchItems: relayTarget?.batchItems,
+            evidenceLogIds: pendingEvidenceLogIds,
+            seenLogIds: pendingSeenLogIds,
+            eligible: !isProactive,
+          });
+          if (!isProactive && !cfg.dryRun && !cfg.paused) {
+            idleRotation.arm(chatKey, liveChatSessions.get(chatKey));
+          }
+        }
+        const live = liveChatSessions.get(chatKey);
+        if (live?.id === convId) {
+          live.binding = getChatSession(chatKey);
+          live.speakers = previousLive?.id === convId ? previousLive.speakers || new Set() : new Set();
+          live.sourceScopes = previousLive?.id === convId ? previousLive.sourceScopes || new Set() : new Set();
+          for (const m of relayTarget?.batchItems || []) live.speakers.add(String(m.senderId));
+          for (const uid of promptSources.ids) live.speakers.add(uid);
+          for (const scope of promptSources.scopes) live.sourceScopes.add(scope);
+        }
         return;
       }
-      if (pendingSeenLogIds.length > 0) {
-        const s = getSeenSet(convId);
-        for (const lid of pendingSeenLogIds) s.add(lid);
-        pendingSeenLogIds = [];
-      }
-      if (pendingSeenMemIds.length > 0) {
-        const ms = getSeenMemSet(convId);
-        for (const mid of pendingSeenMemIds) ms.add(mid);
-        pendingSeenMemIds = [];
-      }
-      if (pendingSeenProfiles.length > 0) {
-        const pm = getSeenProfileMap(convId);
-        for (const [uid, sig] of pendingSeenProfiles) pm.set(uid, sig);
-        pendingSeenProfiles = [];
-      }
-      if (pendingSeenExtras.length > 0) {
-        const em = getSeenExtraMap(convId);
-        if (em) for (const [ek, ev] of pendingSeenExtras) em.set(ek, ev);
-        pendingSeenExtras = [];
-      }
-      persistSeenStateForConv(chatKey, convId);
     };
+    const catTone = Boolean(persona && /猫娘|猫耳|本喵|猫猫人设|catgirl|nekomimi|(?:口癖|语气|句尾|说话|口头禅).{0,15}喵|一只.{0,10}猫/i.test(
+      [persona.id, persona.name, ...(Array.isArray(persona.tags) ? persona.tags : []), persona.body].filter(Boolean).join("\n"),
+    ));
     if (relayTarget?.targetType === "private") {
       thinkingTimer = setTimeout(() => {
         if (isTurnAborted()) return;
         sendFormattedQQMessage({
           targetType: "private",
           targetId: relayTarget.targetId,
-          text: "收到，正在思考中，稍等一下…",
+          text: catTone ? "收到，正在思考/干活中喵，稍等一下下~" : "收到，正在思考处理中，请稍候…",
           isOwner: !isRestricted,
         }).catch(() => {});
       }, 20000);
     }
 
+    const turnBotId = String(cfg?.botQQ || getActiveBotId() || "").trim();
+    const turnInboundImages = typeof rememberTurnChatImages === "function"
+      ? rememberTurnChatImages(chatKey, imagePaths, imageMeta, relayTarget, isPrivateWorkMode, hasInboundImages)
+      : { entries: [], hadExplicitImages: false };
+    let effectiveImagePaths = Array.isArray(imagePaths) ? imagePaths : [];
+    let effectiveVideoPaths = Array.isArray(videoPaths) ? videoPaths : [];
+    let effectiveAudioPaths = Array.isArray(audioPaths) ? audioPaths : [];
+    let mediaBypassBlock = "";
+
+    const memoryToolsEligible = Boolean(
+      !isPrivateWorkMode && !isEphemeralTurn
+      && typeof memoryToolBridge !== "undefined"
+      && typeof memoryScopeAllowed === "function"
+      && memoryScopeAllowed(chatKey),
+    );
+    let memoryBridgeToken = "";
+    let memoryTurnHandle = null;
+    if (memoryToolsEligible) {
+      try {
+        // OpenAI runs memoryToolBridge strictly in-process (zero child MCP process, zero localhost port).
+        memoryBridgeToken = memoryToolBridge.getOrCreateSessionToken(chatKey);
+      } catch (err) {
+        log("[memory-tool-bridge] failed to start, falling back to legacy prompt recall:", err?.message || String(err));
+      }
+    }
+    const memoryToolsAttached = Boolean(memoryBridgeToken);
+    const openAiMemoryTools = memoryToolsAttached
+      ? {
+          definitions: toOpenAiMemoryFunctionTools(),
+          dispatch: (name, args) => memoryToolBridge.dispatchToolCall(memoryBridgeToken, name, args),
+        }
+      : null;
+
+    const sessionOptions = () => ({
+      cwd: process.cwd(),
+      mcpServers: [],
+      model,
+    });
+    let pendingV5TraceLogs = [];
+    let v5TracesPersisted = false;
+    let turnInitialRecallRevision = getRecallRevision(chatKey);
+    const activateMemoryTurn = () => {
+      memoryTurnHandle?.end?.();
+      pendingV5TraceLogs = [];
+      turnInitialRecallRevision = getRecallRevision(chatKey);
+      if (!memoryToolsAttached) {
+        memoryTurnHandle = null;
+        return;
+      }
+      const batch = Array.isArray(relayTarget?.batchItems) ? relayTarget.batchItems : [];
+      const reqSenders = [...new Set(batch.map(it => String(it?.senderId || "").trim()).filter(Boolean))];
+      const requesterId = reqSenders.length === 1 ? reqSenders[0] : String(batch.at(-1)?.senderId || "");
+      memoryTurnHandle = memoryToolBridge.beginTurn({
+        chatKey,
+        botId: getActiveBotId(),
+        requesterId,
+        requesterIds: reqSenders,
+        isOwner: Boolean(isOwner && !isRestricted),
+        ownerQQ: cfg.ownerQQ,
+        ignoredBotIds: cfg.ignoredBotIds,
+        memoryOtherBotIds: cfg.memoryOtherBotIds,
+        isAborted: isTurnAborted,
+        onToolCallLog: (traceObj) => {
+          if (traceObj) pendingV5TraceLogs.push(traceObj);
+        },
+        onToolDisclosure: ({ userIds = [], scopes = [] } = {}) => {
+          const idSet = new Set(promptSources.ids || []);
+          const scopeSet = new Set(promptSources.scopes || []);
+          for (const uid of userIds || []) {
+            const s = String(uid || "").trim();
+            if (s) idSet.add(s);
+          }
+          for (const sc of scopes || []) {
+            const s = String(sc || "").trim();
+            if (s) scopeSet.add(s);
+          }
+          promptSources.ids = [...idSet];
+          promptSources.scopes = [...scopeSet];
+          if (currentRunInfo && !chatKey.endsWith(":work")) {
+            currentRunInfo.promptSources = promptSources;
+          }
+          const live = liveChatSessions.get(chatKey);
+          if (live && (!convId || live.id === convId)) {
+            live.speakers ??= new Set();
+            live.sourceScopes ??= new Set();
+            for (const uid of idSet) live.speakers.add(uid);
+            for (const sc of scopeSet) live.sourceScopes.add(sc);
+          }
+        },
+      });
+    };
+    // Unified single-turn ACP recovery guard (Codex Round 8 A1):
+    // - At most 2 prompt attempts and at most 1 recovery flow (hot reload OR cold rebuild, never stacked).
+    // - Any side-effecting agent (owner work or heavy owner agent) with indeterminate submission, OR
+    //   any turn that already observed tool activity or partial output, NEVER auto-replays.
+    // - Recovery state lives in the outer turn context so loadSession failures cannot mask uncertainty.
+    const MAX_PROMPT_ATTEMPTS = 2;
+    const isSideEffectCapableTurn = Boolean(isOwnerWorkMode || needHeavyOwnerAgent);
+    let promptAttempts = 0;
+    let recoveryUsed = false;
+    let workOutcomeUncertain = false;
+    let outcomeUncertain = false;
+    const isNonReplayableError = (err) => {
+      if (!err) return true;
+      // Positive tool/partial-output signals ALWAYS stop replay, even if another field claims requestSent=false.
+      if (err.hadToolCalls === true || err.hasPartialOutput === true) return true;
+      // Provably never submitted (with no conflicting positive signals above): allow 1 recovery attempt.
+      if (err.requestSent === false) return false;
+      // Side-effecting turns (owner work or heavy owner agent) NEVER replay after possible submission.
+      if (isSideEffectCapableTurn) return true;
+      // Ordinary read-only chat turn after possible submission: MUST explicitly prove BOTH
+      // hadToolCalls === false AND hasPartialOutput === false (unknown/missing/contradictory metadata stops!).
+      if (err.hadToolCalls === false && err.hasPartialOutput === false) return false;
+      return true;
+    };
+    const promptWithRecovery = async (client, sessionId, promptText, extraPromptOpts = {}) => {
+      const submit = async () => {
+        if (promptAttempts >= MAX_PROMPT_ATTEMPTS) {
+          throw Object.assign(new Error("ACP prompt attempt budget exhausted"), { requestSent: false });
+        }
+        promptAttempts += 1;
+        try {
+          return await client.prompt(sessionId, promptText, {
+            timeoutMs: turnTimeoutMs,
+            isAborted: isTurnAborted,
+            model,
+            ...(useOpenAi ? {
+              reasoningEffort,
+              history: extraPromptOpts.history || [],
+              rotationScope: !isEphemeralTurn ? rotationScope(chatKey, cfg, initialRevision) : "",
+              onStepUsage,
+              memoryTools: openAiMemoryTools,
+            } : {}),
+            images: effectiveImagePaths,
+            videos: effectiveVideoPaths,
+            audios: effectiveAudioPaths,
+          });
+        } catch (err) {
+          if (isOwnerWorkMode && err?.requestSent !== false) workOutcomeUncertain = true;
+          if (isNonReplayableError(err)) outcomeUncertain = true;
+          throw err;
+        }
+      };
+      try {
+        return await submit();
+      } catch (err) {
+        if (useOpenAi) throw err;
+        if (workOutcomeUncertain || outcomeUncertain) throw err;
+        if (isTurnAborted() || client.closed) return { aborted: true };
+        if (recoveryUsed || promptAttempts >= MAX_PROMPT_ATTEMPTS) throw err;
+        // Explicit missing-session signal or evicted/replaced non-work worker session delegates cleanly
+        // to the outer single cold-rebuild path instead of stacking hot reload + cold rebuild.
+        const sessionKnownOnWorker = typeof client?.sessionOptions?.has !== "function" || client.sessionOptions.has(sessionId);
+        const preferColdRebuild = err?.sessionMissing === true
+          || err?.acpCode === -32002
+          || (!isOwnerWorkMode && !sessionKnownOnWorker);
+        if (preferColdRebuild) throw err;
+        recoveryUsed = true;
+        log(`Reloading ACP session ${sessionId} before retry:`, err?.message || String(err));
+        try {
+          await client.loadSession({ sessionId, ...sessionOptions() });
+        } catch (loadErr) {
+          // Do not mask first submission uncertainty or fall through to cold rebuild after hot reload consumed recovery.
+          throw loadErr;
+        }
+        if (isTurnAborted() || client.closed) return { aborted: true };
+        return submit();
+      }
+    };
     try {
     let pendingTouchMeta = null;
+    let pendingReplyAnchor = null;
+    let pendingLayer2CueMeta = null;
+    let layer2CueCommitted = false;
+    const layer2TurnId = crypto.randomBytes(8).toString("hex");
+    const releaseLayer2ForTurn = () => {
+      if (pendingLayer2CueMeta?.eventKey && typeof releaseLayer2EventReservation === "function") {
+        releaseLayer2EventReservation({
+          botId: pendingLayer2CueMeta.botId,
+          scope: pendingLayer2CueMeta.scope,
+          userId: pendingLayer2CueMeta.speakerId,
+          eventKey: pendingLayer2CueMeta.eventKey,
+          turnId: layer2TurnId,
+        });
+      }
+      pendingLayer2CueMeta = null;
+    };
+    const reserveLayer2ForTurn = (meta) => {
+      releaseLayer2ForTurn();
+      pendingLayer2CueMeta = meta || null;
+      if (meta?.mode === "inject" && meta.injected && meta.eventKey && typeof reserveLayer2Event === "function") {
+        reserveLayer2Event({
+          botId: meta.botId,
+          scope: meta.scope,
+          userId: meta.speakerId,
+          eventKey: meta.eventKey,
+          turnId: layer2TurnId,
+        });
+      }
+    };
     let evidenceRecorded = false;
-    const recordDeliveredEvidence = () => {
-      if (evidenceRecorded || isTurnAborted() || reply.truncated || reply.modelSwitchFailed || isInternalErrorCandidate) return;
+    const persistPendingV5Traces = (delivered) => {
+      if (v5TracesPersisted || !pendingV5TraceLogs.length) return;
+      if (isTurnAborted() || reply?.aborted || reply?.timedOut || reply?.truncated
+          || reply?.modelSwitchFailed || isInternalErrorCandidate) return;
+      if (isOwnerWorkMode || chatKey.endsWith(":work") || !memoryScopeAllowed(chatKey)) return;
+      const batch = Array.isArray(relayTarget?.batchItems) ? relayTarget.batchItems : [];
+      const reqSenders = [...new Set(batch.map(it => String(it?.senderId || "").trim()).filter(Boolean))];
+      if (reqSenders.some(rid => isNoMemoryUser(rid) || !memoryUserAllowed(rid) || isBlockedUser(rid))) return;
+      const peer = chatKey.startsWith("private:") ? chatKey.slice(8).split(":")[0] : "";
+      if (peer && (isNoMemoryUser(peer) || !memoryUserAllowed(peer) || isBlockedUser(peer))) return;
+      if (getRecallRevision(chatKey) !== turnInitialRecallRevision) return;
+      v5TracesPersisted = true;
+      for (const tr of pendingV5TraceLogs) {
+        try {
+          recordMemoryTrace({
+            whereKey: tr.whereKey || chatKey,
+            query: tr.query,
+            meta: { ...tr.meta, delivered: Boolean(delivered) },
+            previews: tr.previews,
+            shownIds: tr.shownIds,
+            botId: tr.botId || turnBotId,
+            at: tr.at,
+          });
+        } catch (err) {
+          log("v5 trace logging unavailable: " + (err?.message || String(err)));
+        }
+      }
+    };
+    const recordDeliveredEvidence = ({ reactionOnly = false } = {}) => {
+      if (isTurnAborted() || reply.truncated || reply.modelSwitchFailed || isInternalErrorCandidate) return;
+      if (!reactionOnly) persistPendingV5Traces(true);
+      if (evidenceRecorded) return;
       commitSeenAndSession();
       if (deliveredTask) recentCompletedPrivateTasks.set(chatKey,{...deliveredTask,finishedAt:Date.now()});
       if (!pendingTouchMeta || chatKey.endsWith(":work")) return;
@@ -1513,8 +1610,9 @@ async function dispatchToAntigravity(chatKey, buildPromptFn, relayTarget = null,
     };
     let groupMentions = null;
     if (!shouldRotate) {
-      if (!useOpenAi && existing.seenState) {
-        hydrateSeenStateForConv(existing.conversationId, existing.seenState);
+      if (!isOwnerWorkMode) {
+        const id = existing.conversationId;
+        refreshSeenMemory(id,existing.turnCount,changesAtBuild,convSeenMemIds.get(id),convSeenProfiles.get(id),convSeenExtras.get(id));
       }
       const needPersona = existing.personaId !== personaStamp;
       const built = await buildPromptFn({
@@ -1522,166 +1620,81 @@ async function dispatchToAntigravity(chatKey, buildPromptFn, relayTarget = null,
         persona,
         personaUpdated: personaChanged,
         convId: existing.conversationId,
+        memoryToolsAttached,
+        layer2TurnId,
       });
       groupMentions = built?.groupMentions || null;
-      const promptText = typeof built === "string" ? built : built.text;
+      const basePromptText = typeof built === "string" ? built : built.text;
+      const promptText = mediaBypassBlock ? `${basePromptText}\n${mediaBypassBlock}` : basePromptText;
       pendingSeenLogIds = typeof built === "string" ? [] : (built.seenLogIds || []);
+      pendingEvidenceLogIds = typeof built === "string" ? [] : (built.evidenceLogIds || []);
       pendingSeenMemIds = typeof built === "string" ? [] : (built.seenMemIds || []);
       pendingSeenProfiles = typeof built === "string" ? [] : (built.seenProfiles || []);
       pendingSeenExtras = typeof built === "string" ? [] : (built.seenExtras || []);
       pendingTouchMeta = typeof built === "string" ? null : (built.touchMeta || null);
+      pendingReplyAnchor = typeof built === "string" ? null : (built.pendingReplyAnchor || null);
+      reserveLayer2ForTurn(typeof built === "string" ? null : (built.layer2CueMeta || null));
       sentPromptText = promptText;
-      prevMaxStep = useAcp ? -1 : getTranscriptMaxStep(existing.conversationId);
       try {
         if (isTurnAborted()) return { replied: false, aborted: true };
         registerConversationScope(existing.conversationId, scopeRestricted);
-        if (useAcp) {
-          const acp = getAcpClient({ isOwnerPrivate });
-          bindPromptSources(existing.conversationId,acp,built);
-          try {
-            directReply = await acp.prompt(existing.conversationId, promptText, {
-              timeoutMs: turnTimeoutMs,
-              history: useOpenAi ? (built.history || []) : undefined,
-              rotationScope: useOpenAi && !isEphemeralTurn ? rotationScope(chatKey, cfg, initialRevision) : "",
-              onStepUsage: useOpenAi ? onStepUsage : undefined,
-              isAborted: isTurnAborted,
-              model,
-              reasoningEffort,
-              images: imagePaths,
-              videos: videoPaths,
-              audios: audioPaths,
-            });
-          } catch (acpErr) {
-            if (useOpenAi) throw acpErr;
-            if (isTurnAborted() || acp.closed) return { replied: false, aborted: true };
-            // Try loading persisted session once after ACP restart
-            await acp.loadSession({
-              sessionId: existing.conversationId,
-              cwd: getCatWorkspaceDir(),
-              mcpServers: buildAcpMcpServers({ isOwnerPrivate }),
-              model,
-            });
-            if (isTurnAborted() || acp.closed) return { replied: false, aborted: true };
-            directReply = await acp.prompt(existing.conversationId, promptText, {
-              timeoutMs: turnTimeoutMs,
-              history: useOpenAi ? (built.history || []) : undefined,
-              onStepUsage: useOpenAi ? onStepUsage : undefined,
-              isAborted: isTurnAborted,
-              model,
-              reasoningEffort,
-              images: imagePaths,
-              videos: videoPaths,
-              audios: audioPaths,
-            });
-          }
-        } else {
-          await runAgentApi(["send-message", "--as-user", `--model=${model}`, existing.conversationId, promptText]);
-        }
+        const client = getOpenAiClient();
+        bindPromptSources(existing.conversationId, client, built);
+        activateMemoryTurn();
+        directReply = await promptWithRecovery(client, existing.conversationId, promptText, { history: built?.history || [] });
         const nextTurnCount = isProactive ? existing.turnCount : (existing.turnCount + 1);
         const preservedActiveAt = isProactive ? (existing.lastActiveAt || null) : null;
         convId = existing.conversationId;
         pendingSessionUpdate = { turnCount: nextTurnCount, preservedActiveAt };
-        log(`Forwarded to ${convId} (${chatKey}, turn=${nextTurnCount}, backend=${isOpenAiBackend(cfg) ? "openai" : (useAcp ? "acp" : "agentapi")}, model=${model}${personaChanged ? ", personaHotReload" : ""}${isProactive ? ", proactive-no-touch" : ""})`);
+        log(`Forwarded to ${convId} (${chatKey}, turn=${nextTurnCount}, backend=openai, model=${model}${personaChanged ? ", personaHotReload" : ""}${isProactive ? ", proactive-no-touch" : ""})`);
       } catch (err) {
-        if (useOpenAi) throw err;
-        directReply = null;
-        log(`${useAcp ? "acp prompt" : "send-message"} failed for ${existing.conversationId}, rotating:`, err?.message || String(err));
+        throw err;
       }
     }
 
     if (!convId) {
       if (isTurnAborted()) return { replied: false, aborted: true };
-      prevMaxStep = -1;
+      releaseLayer2ForTurn();
       const built = await buildPromptFn({
         includePersona: true,
         persona,
         personaUpdated: false,
         convId: null,
+        memoryToolsAttached,
+        layer2TurnId,
       });
       groupMentions = built?.groupMentions || null;
-      const promptText = typeof built === "string" ? built : built.text;
+      const basePromptText = typeof built === "string" ? built : built.text;
+      const promptText = mediaBypassBlock ? `${basePromptText}\n${mediaBypassBlock}` : basePromptText;
       pendingSeenLogIds = typeof built === "string" ? [] : (built.seenLogIds || []);
+      pendingEvidenceLogIds = typeof built === "string" ? [] : (built.evidenceLogIds || []);
       pendingSeenMemIds = typeof built === "string" ? [] : (built.seenMemIds || []);
       pendingSeenProfiles = typeof built === "string" ? [] : (built.seenProfiles || []);
       pendingSeenExtras = typeof built === "string" ? [] : (built.seenExtras || []);
       pendingTouchMeta = typeof built === "string" ? null : (built.touchMeta || null);
+      pendingReplyAnchor = typeof built === "string" ? null : (built.pendingReplyAnchor || null);
+      reserveLayer2ForTurn(typeof built === "string" ? null : (built.layer2CueMeta || null));
       sentPromptText = promptText;
       if (isTurnAborted()) return { replied: false, aborted: true };
-      if (useAcp) {
-        const acp = getAcpClient({ isOwnerPrivate });
-        convId = await acp.createSession({
-          cwd: useOpenAi ? process.cwd() : getCatWorkspaceDir(),
-          mcpServers: buildAcpMcpServers({ isOwnerPrivate }),
-          model,
-        });
-        if (convId) {
-          if (isTurnAborted() || acp.closed) {
-            await acp.closeSession(convId);
-            return { replied: false, aborted: true };
-          }
-          if (!isEphemeralTurn && !bindFirstTurn()) {
-            if (getChatSession(chatKey)?.conversationId !== convId) await acp.closeSession(convId);
-            return {replied:false,aborted:true};
-          }
-          if (!isEphemeralTurn && existing?.conversationId && existing.conversationId !== convId) {
-            cleanupOldConversation(existing.conversationId).catch(() => {});
-          }
-          registerConversationScope(convId, scopeRestricted);
-          bindPromptSources(convId,acp,built);
-          try {
-            directReply = await acp.prompt(convId, promptText, {
-              timeoutMs: turnTimeoutMs,
-              history: useOpenAi ? (built.history || []) : undefined,
-              rotationScope: useOpenAi && !isEphemeralTurn ? rotationScope(chatKey, cfg, initialRevision) : "",
-              onStepUsage: useOpenAi ? onStepUsage : undefined,
-              isAborted: isTurnAborted,
-              model,
-              reasoningEffort,
-              images: imagePaths,
-              videos: videoPaths,
-              audios: audioPaths,
-            });
-          } catch (acpErr) {
-            if (useOpenAi) throw acpErr;
-            if (isTurnAborted() || acp.closed) return { replied: false, aborted: true };
-            // Recover immediately instead of burning a second full timeout after a mid-turn ACP restart.
-            log(`acp prompt failed right after session/new for ${convId}, retrying once:`, acpErr?.message || String(acpErr));
-            await acp.loadSession({
-              sessionId: convId,
-              cwd: getCatWorkspaceDir(),
-              mcpServers: buildAcpMcpServers({ isOwnerPrivate }),
-              model,
-            });
-            if (isTurnAborted() || acp.closed) return { replied: false, aborted: true };
-            directReply = await acp.prompt(convId, promptText, {
-              timeoutMs: turnTimeoutMs,
-              history: useOpenAi ? (built.history || []) : undefined,
-              onStepUsage: useOpenAi ? onStepUsage : undefined,
-              isAborted: isTurnAborted,
-              model,
-              reasoningEffort,
-              images: imagePaths,
-              videos: videoPaths,
-              audios: audioPaths,
-            });
-          }
-        }
-      } else {
-        const { stdout } = await runAgentApi(["new-conversation", `--model=${model}`, `--title=QQ ${chatKey}`, promptText]);
-        convId = parseConversationId(stdout);
-        if (convId) {
-          if (isTurnAborted() || !bindFirstTurn()) return {replied:false,aborted:true};
-          if (existing?.conversationId && existing.conversationId !== convId) {
-            cleanupOldConversation(existing.conversationId).catch(() => {});
-          }
-          registerConversationScope(convId, scopeRestricted);
-        } else {
-          log(`Created conversation for ${chatKey} (ID not parsed from stdout: ${stdout.slice(0, 120)})`);
-          return;
-        }
-      }
+      const client = getOpenAiClient();
+      convId = await client.createSession(sessionOptions());
       if (convId) {
-        log(`Created conversation ${convId} for ${chatKey} (backend=${isOpenAiBackend(cfg) ? "openai" : (useAcp ? "acp" : "agentapi")}, model=${model})`);
+        if (isTurnAborted() || client.closed) {
+          await client.closeSession(convId);
+          return { replied: false, aborted: true };
+        }
+        if (!isEphemeralTurn && !bindFirstTurn()) {
+          if (getChatSession(chatKey)?.conversationId !== convId) await client.closeSession(convId);
+          return {replied:false,aborted:true};
+        }
+        if (!isEphemeralTurn && existing?.conversationId && existing.conversationId !== convId) {
+          if (!retired) cleanupOldConversation(existing.conversationId).catch(() => {});
+        }
+        registerConversationScope(convId, scopeRestricted);
+        bindPromptSources(convId, client, built);
+        activateMemoryTurn();
+        directReply = await promptWithRecovery(client, convId, promptText, { history: built?.history || [] });
+        log(`Created conversation ${convId} for ${chatKey} (backend=openai, model=${model})`);
       }
     }
 
@@ -1690,12 +1703,14 @@ async function dispatchToAntigravity(chatKey, buildPromptFn, relayTarget = null,
       return { replied: false };
     }
 
-    const reply = directReply || await waitForAssistantReply(convId, prevMaxStep, turnTimeoutMs, isTurnAborted);
+    const reply = directReply || { text: "", alreadySentViaTool: false, timedOut: false, aborted: isTurnAborted() };
     if (thinkingTimer) { clearTimeout(thinkingTimer); thinkingTimer = null; }
+    let pendingWorkCompletion = null;
     const cleanReplyCandidate = String(reply?.text || "").trim();
-    const isInternalErrorCandidate = !reply?.alreadySentViaTool && isInternalAgentErrorReply(cleanReplyCandidate);
+    const isInternalErrorCandidate = !reply?.alreadySentViaTool && isInternalAgentErrorReply(cleanReplyCandidate, isPrivateWorkMode);
     const isSafetyErrorCandidate = isInternalErrorCandidate && isSafetyFilterErrorText(cleanReplyCandidate);
-    const isSilentReply = !reply?.alreadySentViaTool && (!cleanReplyCandidate || cleanReplyCandidate === "NO_REPLY" || /^NO_REPLY\b/.test(cleanReplyCandidate));
+    const isSilentReply = !reply?.alreadySentViaTool && (!cleanReplyCandidate || cleanReplyCandidate === "NO_REPLY"
+      || (!isPrivateWorkMode && /^NO_REPLY\b/.test(cleanReplyCandidate)));
     if (!reply?.aborted && !reply?.timedOut && !isTurnAborted()) {
       if (isSafetyErrorCandidate && !isEphemeralTurn && convId) {
         const expected = provisional || existing;
@@ -1706,12 +1721,17 @@ async function dispatchToAntigravity(chatKey, buildPromptFn, relayTarget = null,
       }
       if (isOwnerPrivate && taskFingerprint && !isInternalErrorCandidate && !reply.truncated && !reply.modelSwitchFailed && !isSilentReply) {
         const recordedModelForDedup = reply?.effectiveModel || model;
-        deliveredTask = {
+        const completed = {
           fingerprint: taskFingerprint,
           model: recordedModelForDedup,
-          tier: reasoningEffort || extractTierFromModel(recordedModelForDedup) || tier,
-          tierRank: getTierRank(reasoningEffort || recordedModelForDedup) || tierRank,
+          tier: extractTierFromModel(recordedModelForDedup) || tier,
+          tierRank: getTierRank(recordedModelForDedup) || tierRank,
         };
+        if (!isOwnerWorkMode) {
+          deliveredTask = completed;
+        } else if (!isSilentReply && !reply.alreadySentViaTool && (!reply.stopReason || reply.stopReason === "end_turn")) {
+          pendingWorkCompletion = completed;
+        }
       }
       if (isOwnerPrivate && !restartNotifiedChats.has(chatKey)) {
         restartNotifiedChats.add(chatKey);
@@ -1743,10 +1763,11 @@ async function dispatchToAntigravity(chatKey, buildPromptFn, relayTarget = null,
         }
         recordTokenUsage({
           chatKey,
+          botId: turnBotId,
           model: recordedModel,
-          backend: isOpenAiBackend(cfg) ? "openai" : (useAcp ? "acp" : "agentapi"),
+          backend: "acp",
           source,
-          isSilent: isSilentReply && !(reply?.generatedImages?.length || reply?.generatedVoices?.length),
+          isSilent: isSilentReply,
           inputTokens: u.inputTokens,
           cachedReadTokens: u.cachedReadTokens,
           cachedWriteTokens: u.cachedWriteTokens,
@@ -1762,10 +1783,11 @@ async function dispatchToAntigravity(chatKey, buildPromptFn, relayTarget = null,
         const estOut = estimateTokensRough(cleanReplyCandidate || "");
         recordTokenUsage({
           chatKey,
+          botId: turnBotId,
           model: recordedModel,
-          backend: isOpenAiBackend(cfg) ? "openai" : (useAcp ? "acp" : "agentapi"),
+          backend: "acp",
           source,
-          isSilent: isSilentReply && !(reply?.generatedImages?.length || reply?.generatedVoices?.length),
+          isSilent: isSilentReply,
           inputTokens: estIn,
           outputTokens: estOut,
           totalTokens: estIn + estOut,
@@ -1774,67 +1796,17 @@ async function dispatchToAntigravity(chatKey, buildPromptFn, relayTarget = null,
           durationMs: dur,
         });
       }
-      if (!useOpenAi && Array.isArray(reply?.extraUsages) && reply.extraUsages.length > 0) {
-        for (const eu of reply.extraUsages) {
-          if (!eu || !(eu.totalTokens > 0)) continue;
-          recordTokenUsage({
-            chatKey,
-            model: eu.model || recordedModel,
-            backend: "openai",
-            source: eu.source || "media_tool",
-            isSilent: false,
-            inputTokens: eu.inputTokens || 0,
-            cachedReadTokens: eu.cachedReadTokens || 0,
-            cachedWriteTokens: eu.cachedWriteTokens || 0,
-            outputTokens: eu.outputTokens || 0,
-            thoughtTokens: eu.thoughtTokens || 0,
-            totalTokens: eu.totalTokens || 0,
-            estimated: Boolean(eu.estimated),
-            durationMs: 0,
-          });
-        }
-      }
+    }
+    else if (!useOpenAi && reply?.usage?.totalTokens > 0) {
+      recordTokenUsage({
+        chatKey, botId: turnBotId, model: reply.effectiveModel || (reply.modelSwitchFailed ? "unknown" : model), backend: "acp", source, isSilent: true,
+        inputTokens: reply.usage.inputTokens, cachedReadTokens: reply.usage.cachedReadTokens,
+        cachedWriteTokens: reply.usage.cachedWriteTokens, outputTokens: reply.usage.outputTokens,
+        thoughtTokens: reply.usage.thoughtTokens, totalTokens: reply.usage.totalTokens,
+        estimated: false, durationMs: Number(reply.durationMs) || Date.now() - turnStartedAt,
+      });
     }
     if (reply.aborted || isTurnAborted()) {
-      const abortedUsage = reply?.usage;
-      if (!useOpenAi && abortedUsage && abortedUsage.totalTokens > 0) {
-        recordTokenUsage({
-          chatKey,
-          model: reply?.effectiveModel || (reply?.modelSwitchFailed ? "unknown" : model),
-          backend: isOpenAiBackend(cfg) ? "openai" : (useAcp ? "acp" : "agentapi"),
-          source,
-          isSilent: true,
-          inputTokens: abortedUsage.inputTokens,
-          cachedReadTokens: abortedUsage.cachedReadTokens,
-          cachedWriteTokens: abortedUsage.cachedWriteTokens,
-          outputTokens: abortedUsage.outputTokens,
-          thoughtTokens: abortedUsage.thoughtTokens,
-          totalTokens: abortedUsage.totalTokens,
-          webSearchCalls: Math.max(0, Number(reply?.webSearchCalls ?? abortedUsage.webSearchCalls) || 0),
-          estimated: false,
-          durationMs: Number(reply?.durationMs) || (Date.now() - turnStartedAt),
-        });
-      }
-      if (!useOpenAi && Array.isArray(reply?.extraUsages) && reply.extraUsages.length > 0) {
-        for (const eu of reply.extraUsages) {
-          if (!eu || !(eu.totalTokens > 0)) continue;
-          recordTokenUsage({
-            chatKey,
-            model: eu.model || model,
-            backend: "openai",
-            source: eu.source || "media_tool",
-            isSilent: true,
-            inputTokens: eu.inputTokens || 0,
-            cachedReadTokens: eu.cachedReadTokens || 0,
-            cachedWriteTokens: eu.cachedWriteTokens || 0,
-            outputTokens: eu.outputTokens || 0,
-            thoughtTokens: eu.thoughtTokens || 0,
-            totalTokens: eu.totalTokens || 0,
-            estimated: Boolean(eu.estimated),
-            durationMs: 0,
-          });
-        }
-      }
       log(`Aborted in-flight wait for ${chatKey} (${convId})`);
       return { replied: false, aborted: true };
     }
@@ -1844,7 +1816,11 @@ async function dispatchToAntigravity(chatKey, buildPromptFn, relayTarget = null,
         sendFormattedQQMessage({
           targetType: "private",
           targetId: relayTarget.targetId,
-          text: `这条消息响应超时已中止，可以稍后再试或发 /reset 重置会话。`,
+          text: isOwnerWorkMode
+            ? "[工作] 请求超时，已请求取消。部分操作可能已执行，重试前请核对文件或命令结果。"
+            : (catTone
+              ? "这条任务超时中止啦（已发取消信号），你可以拆小一点再试或发 /reset 轻装重来喵~"
+              : "当前请求已超时并发送取消信号，可拆分后重试或发送 /reset 重置会话。"),
           isOwner: true,
         }).catch(() => {});
       }
@@ -1862,6 +1838,8 @@ async function dispatchToAntigravity(chatKey, buildPromptFn, relayTarget = null,
     // Revalidate each direct OneBot action, including reactions without a text bubble.
     const liveDeliveryConfig = () => {
       if (cfg.paused || cfg.dryRun) return null;
+      if (typeof admittedAt === "number" && typeof pauseGeneration === "number" && admittedAt !== pauseGeneration) return null;
+      if (relayTarget?.targetType === "group" && typeof isGroupMuted === "function" && isGroupMuted(relayTarget.targetId)) return null;
       const live = loadConfig();
       if (live.paused || live.dryRun || live.botQQ !== cfg.botQQ) return null;
       return checkTargetAllowed(live, relayTarget.targetType, relayTarget.targetId).ok ? live : null;
@@ -1890,13 +1868,12 @@ async function dispatchToAntigravity(chatKey, buildPromptFn, relayTarget = null,
             messageId: msgId || "",
             botId: selfId,
             isBot: true,
-            visible: !(relayTarget.batchItems || []).some(item => isNoMemoryUser(item.senderId)),
+            visible: !isPrivateWorkMode && !mutedParticipant,
             text: summaryText,
             ...(sent && affinityEvidence.outgoing(chatKey, cfg, relayTarget, sent, summaryText)),
           });
-          if (!useOpenAi && insertedId > 0 && convId && !isEphemeralTurn) {
+          if (!useOpenAi && insertedId > 0 && convId && !isEphemeralTurn && !isPrivateWorkMode) {
             getSeenSet(convId).add(insertedId);
-            persistSeenStateForConv(chatKey, convId);
           }
         } catch {}
       };
@@ -1936,14 +1913,16 @@ async function dispatchToAntigravity(chatKey, buildPromptFn, relayTarget = null,
       }
       return { sentMediaCount, mediaMsgIds: sentIds };
     };
-
-    const rawCleanReply = String(reply.text || "").trim().replace(/(?:^|\n)\s*NO_REPLY\s*(?:\n|$)/g, "\n").trim();
-    if (!rawCleanReply || rawCleanReply === "NO_REPLY" || /^NO_REPLY\b/.test(rawCleanReply)) {
+    const rawCleanReply = isPrivateWorkMode ? cleanReplyCandidate
+      : String(reply.text || "").trim().replace(/(?:^|\n)\s*NO_REPLY\s*(?:\n|$)/g, "\n").trim();
+    if (!rawCleanReply || rawCleanReply === "NO_REPLY" || (!isPrivateWorkMode && /^NO_REPLY\b/.test(rawCleanReply))) {
       if (hasGeneratedMedia) {
         const { sentMediaCount, mediaMsgIds } = await deliverGeneratedMedia({ withReplyAnchor: true });
         if (sentMediaCount > 0) recordDeliveredEvidence();
+        else persistPendingV5Traces(false);
         return { replied: sentMediaCount > 0, messageIds: mediaMsgIds };
       }
+      persistPendingV5Traces(false);
       log(`Silent turn (NO_REPLY) for ${chatKey} (source=${source})`);
       if (source === "chat" && relayTarget?.targetType === "group" && !cfg.dryRun && fs.existsSync(NO_REPLY_STICKER_PATH)) {
         const gid = String(relayTarget.targetId || "");
@@ -1967,7 +1946,7 @@ async function dispatchToAntigravity(chatKey, buildPromptFn, relayTarget = null,
       }
       return { replied: false };
     }
-    if (isInternalAgentErrorReply(rawCleanReply)) {
+    if (isInternalAgentErrorReply(rawCleanReply, isPrivateWorkMode)) {
       log(`Intercepted internal agent error reply for ${chatKey} (${convId}), forwarding to owner`);
       forwardAgentErrorToOwner(cfg, {
         chatKey,
@@ -1979,27 +1958,57 @@ async function dispatchToAntigravity(chatKey, buildPromptFn, relayTarget = null,
       }).catch(() => {});
       return { replied: false, errorIntercepted: true };
     }
-    const drawMatch = rawCleanReply.match(/(?<!`)<draw:([^>]+)>(?!`)/i);
-    const rawDrawSpec = drawMatch ? drawMatch[1].trim() : "";
-    const drawPromptCheck = rawDrawSpec.replace(/^ref\|/i, "").replace(/[\s.…·\-_,，。!?！？]+/g, "");
-    const isPlaceholderDraw = !drawPromptCheck || drawPromptCheck.length < 2 || /^(画面描述|描述|prompt|desc)$/i.test(drawPromptCheck);
-    const drawSpec = isPlaceholderDraw ? "" : rawDrawSpec;
-    let strippedReply = drawSpec ? rawCleanReply.replace(/(?<!`)<draw:[^>]+>(?!`)/gi, "").trim() : rawCleanReply;
-    const thinkMatch = strippedReply.match(/(?<!`)<think:(low|medium|high|xhigh|auto|default)>(?!`)/i);
-    if (thinkMatch) {
-      strippedReply = strippedReply.replace(/(?<!`)<think:(?:low|medium|high|xhigh|auto|default)>(?!`)/gi, "").trim();
-      if (isOwnerPrivate) {
-        const tier = thinkMatch[1].toLowerCase();
-        if (tier === "auto" || tier === "default") {
-          manualTierLocks.delete(chatKey);
-          onceTierHints.delete(chatKey);
-          log(`Dynamic thinking tier reset to auto for ${chatKey}`);
-        } else {
-          onceTierHints.set(chatKey, { tier, expiresAt: Date.now() + TIER_CONTEXT_TTL_MS });
-          log(`Dynamic next-turn thinking hint for ${chatKey} -> ${tier}`);
+    let firstDrawSpec = "";
+    let strippedReply = rawCleanReply;
+    if (!isPrivateWorkMode) {
+      const drawScan = extractAngleTagsOutsideCode(rawCleanReply, ["draw"], { allowBare: false, strip: true });
+      for (const tag of drawScan.tags) {
+        const spec = String(tag.payload || "").trim();
+        if (spec) {
+          firstDrawSpec = spec;
+          break;
         }
       }
+      if (drawScan.tags.length > 0) {
+        strippedReply = drawScan.strippedText.trim();
+      }
     }
+    const rawDrawSpec = firstDrawSpec;
+    const parsedDraw = rawDrawSpec
+      ? (typeof parseDrawSpec === "function"
+        ? parseDrawSpec(rawDrawSpec)
+        : (() => {
+            const c = rawDrawSpec.replace(/^ref\|/i, "").replace(/[\s.…·\-_,，。!?！？]+/g, "");
+            const ph = !c || c.length < 2 || /^(画面描述|描述|prompt|desc)$/i.test(c);
+            return { useRef: /^ref\|/i.test(rawDrawSpec), useImg: false, prompt: ph ? "" : rawDrawSpec.replace(/^ref\|/i, "").trim(), isPlaceholder: ph };
+          })())
+      : null;
+    const drawSpec = parsedDraw && !parsedDraw.isPlaceholder ? rawDrawSpec : "";
+    let detectedThinkTier = "";
+    const validThinkTags = new Set(["none", "low", "medium", "high", "xhigh", "max", "auto", "default"]);
+    if (!isPrivateWorkMode) {
+      const thinkScan = extractAngleTagsOutsideCode(strippedReply, ["think"], { allowBare: false, strip: true });
+      for (const tag of thinkScan.tags) {
+        const candidate = String(tag.payload || "").trim().toLowerCase();
+        if (!detectedThinkTier && validThinkTags.has(candidate)) {
+          detectedThinkTier = candidate;
+        }
+      }
+      if (thinkScan.tags.length > 0) {
+        strippedReply = thinkScan.strippedText.trim();
+      }
+    }
+    if (detectedThinkTier && (useOpenAi || isOwnerPrivate)) {
+      if (detectedThinkTier === "auto" || detectedThinkTier === "default") {
+        manualTierLocks.delete(chatKey);
+        onceTierHints.delete(chatKey);
+        log(`Dynamic thinking tier reset to auto for ${chatKey}`);
+      } else if (useOpenAi || ["low", "medium", "high", "xhigh"].includes(detectedThinkTier)) {
+        onceTierHints.set(chatKey, { tier: detectedThinkTier, expiresAt: Date.now() + TIER_CONTEXT_TTL_MS });
+        log(`Dynamic next-turn thinking hint for ${chatKey} -> ${detectedThinkTier}`);
+      }
+    }
+    let drawStarted = false;
     if (drawSpec) {
       const triggerUserId = relayTarget.atUserId
         || relayTarget.batchItems?.[relayTarget.batchItems.length - 1]?.senderId
@@ -2007,22 +2016,72 @@ async function dispatchToAntigravity(chatKey, buildPromptFn, relayTarget = null,
       const isOwnerUser = !isRestricted || (cfg?.ownerQQ && String(triggerUserId) === String(cfg.ownerQQ));
       const quota = checkAndConsumeDrawQuota(triggerUserId, isOwnerUser);
       if (quota.allowed) {
-        triggerBackgroundDraw(drawSpec, relayTarget.targetType, relayTarget.targetId);
+        if (cfg.dryRun) {
+          drawStarted = true;
+        } else if (liveDeliveryConfig()) {
+          const chatImages = parsedDraw?.useImg && typeof resolveChatDrawRefImages === "function"
+            ? resolveChatDrawRefImages(chatKey, turnInboundImages, cfg)
+            : [];
+          drawStarted = Boolean(
+            triggerBackgroundDraw(drawSpec, relayTarget.targetType, relayTarget.targetId, {
+              skipStartSticker: true,
+              chatImages,
+            }),
+          );
+        }
       } else {
         log(`Draw quota exceeded for user ${triggerUserId} (${quota.used}/${quota.limit})`);
+        const quotaMsg = catTone
+          ? `今天画图额度 ${quota.limit} 张已经用完啦，明天再来找本喵画吧~`
+          : `今日画图额度（${quota.limit} 张）已用完，请明天再试。`;
         strippedReply = strippedReply
-          ? `${strippedReply}|||（今天画图额度 ${quota.limit} 张已经用完啦，明天再来找本喵画吧~）`
-          : `今天画图额度 ${quota.limit} 张已经用完啦，明天再来找本喵画吧~`;
+          ? `${strippedReply}|||（${quotaMsg}）`
+          : quotaMsg;
       }
     }
     let reactionSent=false;
-    const reactMatches = [...strippedReply.matchAll(/(?<!`)<react:([^>]+)>(?!`)/gi)];
+    const reactMatches = [];
+    if (!isPrivateWorkMode) {
+      const reactScan = extractAngleTagsOutsideCode(strippedReply, ["react"], { allowBare: false, strip: true });
+      for (const tag of reactScan.tags) {
+        const spec = String(tag.payload || "").trim();
+        if (spec) reactMatches.push([`<react:${spec}>`, spec]);
+      }
+      if (reactScan.tags.length > 0) {
+        strippedReply = reactScan.strippedText.trim();
+      }
+    }
     if (reactMatches.length > 0) {
-      strippedReply = strippedReply.replace(/(?<!`)<react:[^>]+>(?!`)/gi, "").trim();
       if (relayTarget.targetType === "group") {
         const fallbackMsgId = relayTarget.replyToMessageId
           || relayTarget.batchItems?.[relayTarget.batchItems.length - 1]?.messageId
           || "";
+        const batchVisibleMsgIds = new Set();
+        if (fallbackMsgId) batchVisibleMsgIds.add(String(fallbackMsgId));
+        for (const it of relayTarget.batchItems || []) {
+          if (it?.messageId) batchVisibleMsgIds.add(String(it.messageId));
+          if (it?.replyToId) batchVisibleMsgIds.add(String(it.replyToId));
+        }
+        const isReactTargetAllowed = (mid) => {
+          const idStr = String(mid || "").trim();
+          if (!idStr) return false;
+          if (typeof isMessageRecalled === "function" && isMessageRecalled(idStr)) return false;
+          if (batchVisibleMsgIds.has(idStr)) return true;
+          if (typeof getDb === "function" && chatKey) {
+            try {
+              const bot = String(cfg?.botQQ || selfId || "").trim();
+              const row = bot
+                ? getDb().prepare(
+                    "SELECT 1 FROM memory_chat_log WHERE chat_key = ? AND bot_id = ? AND message_id = ? LIMIT 1",
+                  ).get(chatKey, bot, idStr)
+                : getDb().prepare(
+                    "SELECT 1 FROM memory_chat_log WHERE chat_key = ? AND message_id = ? LIMIT 1",
+                  ).get(chatKey, idStr);
+              if (row) return true;
+            } catch {}
+          }
+          return false;
+        };
         for (const m of reactMatches.slice(0, 3)) {
           const spec = String(m[1] || "").trim();
           if (!spec) continue;
@@ -2034,25 +2093,29 @@ async function dispatchToAntigravity(chatKey, buildPromptFn, relayTarget = null,
             rawEmoji = (right || "").trim();
           }
           const emojiId = resolveReactionEmojiId(rawEmoji);
-          if (targetMsgId && emojiId) {
+          if (targetMsgId && emojiId && isReactTargetAllowed(targetMsgId)) {
             const live = liveDeliveryConfig();
             if (!live) break;
             await setMsgEmojiLike(resolveOneBotConnection(live), { messageId: targetMsgId, emojiId, set: true })
-              .then(() => { reactionSent=true; recordDeliveredEvidence(); log(`Reacted to msg ${targetMsgId} with emoji ${emojiId}`); })
+              .then(() => { reactionSent=true; recordDeliveredEvidence({ reactionOnly: true }); log(`Reacted to msg ${targetMsgId} with emoji ${emojiId}`); })
               .catch((err) => log(`Failed to react msg ${targetMsgId}:`, err?.message || String(err)));
           }
         }
       }
-      if (!strippedReply && !hasGeneratedMedia) {
+      if (!strippedReply && !drawStarted) {
+        persistPendingV5Traces(false);
         return { replied: reactionSent, reactedOnly: reactionSent, messageIds: [] };
       }
     }
-    const visibleAfterSilentTags = stripInlineMemoryTags(stripAffinityTags(strippedReply)).cleaned.trim();
+    const visibleAfterSilentTags = isPrivateWorkMode
+      ? workReplyText(strippedReply)
+      : stripInlineMemoryTags(stripAffinityTags(strippedReply)).cleaned.trim();
+    if (isPrivateWorkMode) strippedReply = visibleAfterSilentTags;
     const hadReactAction = reactionSent;
-      if (!visibleAfterSilentTags) {
+    if (!visibleAfterSilentTags && !drawStarted) {
+      if (isPrivateWorkMode) return { replied: false };
       // Persist any trailing <mem:...> or <affinity .../> tags cleanly without sending a visible bubble
       try {
-        if (chatKey.endsWith(":work")) return { replied:false, messageIds:[] };
         const silentRes = await sendFormattedQQMessage({
           targetType: relayTarget.targetType,
           targetId: relayTarget.targetId,
@@ -2066,15 +2129,13 @@ async function dispatchToAntigravity(chatKey, buildPromptFn, relayTarget = null,
       } catch (err) {
         log(`Failed to persist silent tags for ${chatKey}:`, err?.message || String(err));
       }
-      if (hasGeneratedMedia) {
-        const { sentMediaCount, mediaMsgIds } = await deliverGeneratedMedia({ withReplyAnchor: true });
-        if (sentMediaCount > 0) recordDeliveredEvidence();
-        return { replied: hadReactAction || sentMediaCount > 0, reactedOnly: hadReactAction && !sentMediaCount, messageIds: mediaMsgIds };
-      }
+      persistPendingV5Traces(false);
       return { replied: hadReactAction, reactedOnly: hadReactAction, messageIds: [] };
     }
-    const uncachedIn = (Number(reply?.usage?.inputTokens) || 0) + (Number(reply?.usage?.cachedWriteTokens) || 0);
-    const bigCtxHintNeeded = isOwnerPrivate && uncachedIn >= PRIVATE_FAT_CTX_TOKENS
+    const uncachedIn = Number(reply?.usage?.inputTokens) || 0;
+    const trackedCtx = getTrackedChatContextTokens(chatKey);
+    const bigCtxMetric = Math.max(uncachedIn, trackedCtx);
+    const bigCtxHintNeeded = isOwnerPrivate && bigCtxMetric >= PRIVATE_FAT_CTX_TOKENS
       && (Date.now() - (bigCtxHintAt.get(chatKey) || 0) >= BIG_CTX_HINT_COOLDOWN_MS);
     if (bigCtxHintNeeded) bigCtxHintAt.set(chatKey, Date.now());
     const currentTurns = Number(getChatSession(chatKey)?.turnCount) || 0;
@@ -2083,7 +2144,9 @@ async function dispatchToAntigravity(chatKey, buildPromptFn, relayTarget = null,
     if (turnLimitHintNeeded) turnLimitHintedConv.set(chatKey, convId);
     const hintLines = [];
     if (bigCtxHintNeeded) {
-      hintLines.push(`（💡 本轮未命中输入达 ${Math.round(uncachedIn / 1000)}k，干完活建议发 /切换 或 /reset 省额度）`);
+      hintLines.push(catTone
+        ? `（💡 当前上下文已达 ${Math.round(bigCtxMetric / 1000)}k（>=256k 交接阈值），干完活建议发 /reset 轻装续跑喵）`
+        : `（💡 当前上下文已达 ${Math.round(bigCtxMetric / 1000)}k（>=256k 交接阈值），任务完成后建议发 /reset 重置会话）`);
     }
     if (turnLimitHintNeeded) {
       hintLines.push(`（💡 当前私聊会话已满 ${currentTurns} 轮，不会自动重开；干完活想重置可发 /reset 或 /new）`);
@@ -2091,18 +2154,14 @@ async function dispatchToAntigravity(chatKey, buildPromptFn, relayTarget = null,
     const replyWithHint = hintLines.length > 0
       ? `${strippedReply}\n${hintLines.join("\n")}`
       : strippedReply;
-    const cleanReply = String(chatKey || "").endsWith(":work")
-      ? (/^<reply:[^>]+>/i.test(replyWithHint)
-        ? replyWithHint.replace(/^(<reply:[^>]+>)\s*/i, "$1[工作] ")
-        : `[工作] ${replyWithHint}`)
-      : replyWithHint;
+    const cleanReply = isPrivateWorkMode ? `[工作] ${replyWithHint}` : replyWithHint;
+    const forcedStickerPath = "";
     try {
       const sent = chatKey.endsWith(":work") ? null : sentAddresses();
       const res = await sendFormattedQQMessage({
         targetType: relayTarget.targetType,
         targetId: relayTarget.targetId,
         text: cleanReply,
-        allowSocialMemory: !chatKey.endsWith(":work"),
         avoidGroupAts: groupMentions,
         onSentSegments: sent?.onSentSegments,
         replyToMessageId: relayTarget.replyToMessageId,
@@ -2110,27 +2169,97 @@ async function dispatchToAntigravity(chatKey, buildPromptFn, relayTarget = null,
         batchItems: relayTarget.batchItems || [],
         isOwner: !isRestricted,
         preserveStickers: Boolean(relayTarget?.preserveStickers),
+        allowInlineMemory: !isPrivateWorkMode,
+        literalWork: isPrivateWorkMode,
+        canSendLiteralWork: isPrivateWorkMode,
+        requesterId: relayTarget.targetType === "private" ? String(relayTarget.targetId || "") : "",
+        forcedStickerPath,
       });
       const sentAny = Boolean(res?.ok && !res.dryRun && (res.sentCount || 0) > 0);
-      const deliveredText = sentAny ? res.deliveredText ?? "" : "";
-      if (sentAny) {
+      const workDelivered = sentAny && !res.partial && !res.error && !res.blocked;
+      // Do not log an unsent suffix as delivered or suppress a manual retry.
+      const deliveredText = isPrivateWorkMode
+        ? (workDelivered ? cleanReply : res?.partialWorkText || "")
+        : (sentAny ? res.deliveredText ?? "" : "");
+      if (sentAny && (!isPrivateWorkMode || deliveredText)) {
+        if (pendingWorkCompletion && workDelivered && !isTurnAborted()) {
+          recentCompletedPrivateTasks.set(chatKey, { ...pendingWorkCompletion, finishedAt: Date.now() });
+        }
         recordDeliveredEvidence();
+        // Dedicated Layer 2 conservative 24h exposure cooldown: ONLY on complete visible text delivery
+        // (never on silent NO_REPLY, pure emoji reaction, dryRun, partial, truncated, aborted, or failed sends).
+        if (typeof commitLayer2CueExposure === "function" && !layer2CueCommitted
+            && pendingLayer2CueMeta?.mode === "inject" && pendingLayer2CueMeta.injected
+            && workDelivered && Boolean(String(deliveredText || "").trim())
+            && !isTurnAborted() && !reply.aborted && !reply.timedOut && !reply.truncated
+            && !reply.modelSwitchFailed && !isInternalErrorCandidate && !isSilentReply) {
+          layer2CueCommitted = true;
+          try {
+            const cueRes = commitLayer2CueExposure(pendingLayer2CueMeta, { turnId: layer2TurnId });
+            if (cueRes?.ok) {
+              const cueFactIds = (Array.isArray(pendingLayer2CueMeta.sourceFactIds) ? pendingLayer2CueMeta.sourceFactIds : [])
+                .map(Number)
+                .filter((n) => Number.isInteger(n) && n > 0);
+              const cueSummary = String(pendingLayer2CueMeta.shadowSummary || "").trim();
+              recordMemoryTrace({
+                whereKey: pendingLayer2CueMeta.scope || chatKey,
+                query: `极薄线索注入${pendingLayer2CueMeta.speakerId ? ` (${pendingLayer2CueMeta.speakerId})` : ""}`,
+                shownIds: cueFactIds,
+                botId: pendingLayer2CueMeta.botId || turnBotId,
+                meta: {
+                  entryType: "layer2_cue",
+                  toolName: "layer2_cue",
+                  turnId: String(layer2TurnId || ""),
+                  seq: 1,
+                  args: {
+                    ...(pendingLayer2CueMeta.speakerId ? { speakerId: String(pendingLayer2CueMeta.speakerId) } : {}),
+                    ...(pendingLayer2CueMeta.eventStage ? { eventStage: String(pendingLayer2CueMeta.eventStage) } : {}),
+                    ...(pendingLayer2CueMeta.hasCommStyle ? { hasCommStyle: true } : {}),
+                  },
+                  ok: true,
+                  elapsedMs: 0,
+                  responseBytes: Buffer.byteLength(cueSummary, "utf8"),
+                  maxBytes: 6000,
+                  delivered: true,
+                  counts: {
+                    ...(cueFactIds.length ? { memories: cueFactIds.length } : {}),
+                    ...(pendingLayer2CueMeta.hasCommStyle ? { style: 1 } : {}),
+                  },
+                  uids: pendingLayer2CueMeta.speakerId ? [String(pendingLayer2CueMeta.speakerId)] : [],
+                  logIds: [],
+                  scopes: [String(pendingLayer2CueMeta.scope || chatKey)].filter(Boolean),
+                  summaryText: cueSummary || "极薄线索注入",
+                },
+                previews: cueSummary
+                  ? cueSummary.split(" | ").slice(0, 4).map((seg, idx) => ({
+                      kind: "cue",
+                      ...(idx === 0 && Number(pendingLayer2CueMeta.eventMemoryId) > 0 ? { id: Number(pendingLayer2CueMeta.eventMemoryId) } : {}),
+                      ...(pendingLayer2CueMeta.speakerId ? { uid: String(pendingLayer2CueMeta.speakerId) } : {}),
+                      badge: idx === 0 && pendingLayer2CueMeta.eventStage ? `线索·${pendingLayer2CueMeta.eventStage}` : "极薄线索",
+                      text: seg.slice(0, 140),
+                      sub: String(pendingLayer2CueMeta.dayKey || "").slice(0, 80),
+                    }))
+                  : [],
+              });
+            }
+          } catch {}
+        }
         try {
           const logCleanText = deliveredText;
           const sentMsgId = res?.messageIds?.[0] || "";
           const addressed = sent && affinityEvidence.outgoing(chatKey, cfg, relayTarget, sent, logCleanText);
           const insertedId = appendChatLog({
             chatKey,
-            senderId: selfId || "bot",
-            senderName: cfg.botName || "我",
             botId: selfId,
             isBot: true,
-            visible: !(relayTarget.batchItems || []).some(item => isNoMemoryUser(item.senderId)),
+            visible: !isPrivateWorkMode && !mutedParticipant,
+            senderId: selfId || "bot",
+            senderName: cfg.botName || "我",
             messageId: sentMsgId,
             text: logCleanText || "[表情包]",
             ...addressed,
           });
-          if (relayTarget.targetType === "group" && logCleanText && !(relayTarget.batchItems || []).some(item => isNoMemoryUser(item.senderId))) {
+          if (relayTarget.targetType === "group" && logCleanText && !mutedParticipant) {
             const sourceIds = groupReplySources(chatKey,selfId,relayTarget.batchItems,addressed?.botReplyTo);
             const current = liveChatSessions.get(chatKey);
             if (current?.id === convId) for (const id of sourceIds) current.speakers?.add(id);
@@ -2145,24 +2274,28 @@ async function dispatchToAntigravity(chatKey, buildPromptFn, relayTarget = null,
               persona: persona?.id || "",
               body: logCleanText,
             });
+            if (pendingReplyAnchor && insertedId > 0 && sentMsgId && workDelivered
+                && !isTurnAborted() && !reply.truncated && !reply.modelSwitchFailed && !isInternalErrorCandidate
+                && (!pendingReplyAnchor.triggerMessageId || !isMessageRecalled(pendingReplyAnchor.triggerMessageId))) {
+              // Reply anchor tracking retired in Plan B
+            }
           }
-          // Mark bot's own just-sent reply as seen in convId directly using inserted rowid (skip for ephemeral)
-          if (!useOpenAi && insertedId > 0 && convId && !isEphemeralTurn) {
+          // Mark bot's own just-sent reply as seen in convId directly using inserted rowid (skip for ephemeral so main session sees it in [RECENT])
+          if (!useOpenAi && insertedId > 0 && convId && !isEphemeralTurn && !isPrivateWorkMode) {
             getSeenSet(convId).add(insertedId);
-            persistSeenStateForConv(chatKey, convId);
           }
         } catch {}
       }
       let mediaDelivery = { sentMediaCount: 0, mediaMsgIds: [] };
       if (hasGeneratedMedia) {
         mediaDelivery = await deliverGeneratedMedia({ withReplyAnchor: !(res?.ok && (res?.sentCount || 0) > 0) });
-        if (mediaDelivery.sentMediaCount>0) recordDeliveredEvidence();
+        if (mediaDelivery.sentMediaCount > 0) recordDeliveredEvidence();
       }
       log(
         `Relayed direct reply to ${chatKey} (sent=${res?.sentCount || 0}, media=${mediaDelivery.sentMediaCount}, dryRun=${Boolean(res?.dryRun)}${isEphemeralTurn ? ", ephemeral=true" : ""}${res?.savedInlineMemories ? `, inlineMem=${res.savedInlineMemories}` : ""}${res?.affinityChangesApplied ? `, aff=${res.affinityChangesApplied}` : ""})`,
       );
       return {
-        replied: Boolean((res?.ok && (res?.sentCount || 0) > 0) || hadReactAction || mediaDelivery.sentMediaCount > 0),
+        replied: isPrivateWorkMode ? workDelivered : Boolean((res?.ok && (res?.sentCount || 0) > 0) || hadReactAction || mediaDelivery.sentMediaCount > 0),
         messageIds: [...(Array.isArray(res?.messageIds) ? res.messageIds : []), ...mediaDelivery.mediaMsgIds],
         reactedOnly: hadReactAction && !sentAny && !mediaDelivery.sentMediaCount,
         ...(res?.partial && { partial: true, error: res.error }),
@@ -2175,7 +2308,10 @@ async function dispatchToAntigravity(chatKey, buildPromptFn, relayTarget = null,
     }
     } catch (dispatchErr) {
       if (!isTurnAborted()) {
-        const errMsg = dispatchErr?.stack || dispatchErr?.message || String(dispatchErr);
+        const detail = dispatchErr?.stack || dispatchErr?.message || String(dispatchErr);
+        const errMsg = workOutcomeUncertain
+          ? "工作请求中断，操作可能已执行。为避免重复执行，未自动重发。重试前请核对文件或命令结果。\n" + detail
+          : detail;
         log(`Dispatch error for ${chatKey}:`, dispatchErr?.message || String(dispatchErr));
         forwardAgentErrorToOwner(cfg, {
           chatKey,
@@ -2188,12 +2324,19 @@ async function dispatchToAntigravity(chatKey, buildPromptFn, relayTarget = null,
       }
       throw dispatchErr;
     } finally {
-      for (const usage of mediaSteps) {
-        recordTokenUsage({ ...usage, chatKey, source:usage.source || "media_tool", isSilent:silentApiTurn, backend:"openai" });
+      if (useOpenAi) {
+        for (const usage of mediaSteps) {
+          recordTokenUsage({ ...usage, botId: turnBotId, chatKey, source: usage.source || "media_tool", isSilent: silentApiTurn, backend: "openai" });
+        }
+        for (const step of apiSteps) {
+          recordTokenUsage({ ...step, botId: turnBotId, chatKey, source, isSilent: silentApiTurn, backend: "openai" });
+        }
       }
-      for (const step of apiSteps) {
-        recordTokenUsage({ ...step, chatKey, source, isSilent: silentApiTurn, backend: "openai" });
+      if (typeof releaseLayer2ForTurn === "function") {
+        try { releaseLayer2ForTurn(); } catch {}
       }
+      memoryTurnHandle?.end?.();
+      memoryTurnHandle = null;
       if (thinkingTimer) { clearTimeout(thinkingTimer); thinkingTimer = null; }
       // A provisional binding allows /stop while a first response is
       // running. Never give an undelivered turn a fresh idle deadline.
@@ -2207,29 +2350,89 @@ async function dispatchToAntigravity(chatKey, buildPromptFn, relayTarget = null,
   });
 }
 
+// Older work sessions may still append silent directives. Ignore them
+// outside code and keep every example, including unfinished fences, literal.
+function workReplyText(text) {
+  const str = String(text ?? "");
+  if (!str.includes("<")) return str;
+  const noMem = extractAngleTagsOutsideCode(str, ["mem"], { allowBare: false, strip: true }).strippedText;
+  return stripAffinityTags(noMem).trim();
+}
+
 async function replyCommandOutput(evt, text) {
   const cfg = loadConfig();
+  const isOwnerSender = Boolean(cfg.ownerQQ && String(evt?.user_id || "") === String(cfg.ownerQQ));
+  if (cfg.dryRun && !isOwnerSender) {
+    log(`[dryRun] Suppressed non-owner command reply to ${evt?.message_type === "group" ? `group:${evt.group_id}` : `private:${evt?.user_id}`}`);
+    return false;
+  }
   const conn = resolveOneBotConnection(cfg);
   const segs = buildMessageSegments({ text });
   if (evt.message_type === "group" && evt.group_id) {
     await sendGroupMsg(conn, String(evt.group_id), segs);
+    return true;
   } else if (evt.user_id) {
     await sendPrivateMsg(conn, String(evt.user_id), segs);
+    return true;
   }
+  return false;
+}
+
+function isApprovedLocalMediaPath(raw) {
+  if (!raw || typeof raw !== "string") return false;
+  let candidatePath = raw.trim();
+  if (!candidatePath) return false;
+  try {
+    if (/^file:/i.test(candidatePath)) {
+      const u = new URL(candidatePath);
+      if (u.hostname || u.search || u.hash) return false;
+      candidatePath = fileURLToPath(u);
+    }
+    if (!path.isAbsolute(candidatePath) || /^[\\/]{2}/.test(candidatePath) || candidatePath.includes("\0")) return false;
+    const candidate = path.resolve(candidatePath);
+    const lst = fs.lstatSync(candidate);
+    if (!lst.isFile() || lst.isSymbolicLink()) return false;
+    const real = fs.realpathSync(candidate);
+    const roots = [
+      path.join(botTempDir(), "hepcat-media"),
+      path.join(getDataDir(), "media"),
+      path.join(getDataDir(), "stickers"),
+      path.join(PLUGIN_ROOT, "assets", "stickers"),
+      path.join(PLUGIN_ROOT, "assets", "special-stickers"),
+      ...(process.env.HEPCAT_MEDIA_ROOTS || "").split(path.delimiter).filter((p) => path.isAbsolute(p) && path.resolve(p) !== path.parse(p).root),
+    ];
+    const within = (dir, file) => {
+      const rel = path.relative(dir, file);
+      return Boolean(rel && !path.isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + path.sep));
+    };
+    for (const root of roots) {
+      if (!within(root, candidate)) continue;
+      try {
+        if (fs.lstatSync(root).isSymbolicLink()) continue;
+        if (within(fs.realpathSync(root), real)) return true;
+      } catch {}
+    }
+  } catch {}
+  return false;
 }
 
 async function resolveStealImageSource(evt, cfg, replyToId) {
   const pickSource = async (imgs) => {
     for (const img of imgs) {
-      if (img?.url && /^https?:\/\/|^file:\/\//i.test(img.url)) return img.url;
-      if (img?.path && fs.existsSync(img.path)) return img.path;
-      if (img?.file && fs.existsSync(img.file)) return img.file;
+      if (img?.url && /^https?:\/\//i.test(img.url)) return img.url;
+      if (img?.url && /^file:\/\//i.test(img.url) && isApprovedLocalMediaPath(img.url)) return img.url;
+      if (img?.path && isApprovedLocalMediaPath(img.path)) return img.path;
+      if (img?.file && isApprovedLocalMediaPath(img.file)) return img.file;
       if (img?.file) {
         try {
           const conn = resolveOneBotConnection(cfg);
           const info = await getImageInfo(conn, img.file);
-          const resolved = String(info?.url || info?.file || "").trim();
-          if (resolved) return resolved;
+          const urlCand = String(info?.url || "").trim();
+          if (urlCand && /^https?:\/\//i.test(urlCand)) return urlCand;
+          for (const localCand of [info?.url, info?.file, info?.path]) {
+            const s = String(localCand || "").trim();
+            if (s && isApprovedLocalMediaPath(s)) return s;
+          }
         } catch {}
       }
     }
@@ -2253,20 +2456,14 @@ async function resolveStealImageSource(evt, cfg, replyToId) {
 const gatewayReports = createGatewayReports({
   execFileAsync,
   resolveAgyBinary,
-  isAcpBackend,
-  getAcpClient,
-  getOwnerAcpClient: () => ownerAcpClient,
-  setOwnerAcpClient: (v) => { ownerAcpClient = v; },
-  getChatAcpClient: () => chatAcpClient,
-  setChatAcpClient: (v) => { chatAcpClient = v; },
   getOpenAiClient: () => openAiClient,
   setOpenAiClient: (v) => { openAiClient = v; },
-  buildAcpMcpServers,
   enqueueChat,
   abortChatInFlight,
   cancelActiveChatTurn,
   getOwnerPrivateChatKey,
   getTrackedChatContextTokens,
+  isGroupMuted,
   listActiveMutedGroups,
   getActiveWs: () => activeWs,
   getNextProactiveAt: () => nextProactiveAt,
@@ -2277,28 +2474,24 @@ const gatewayReports = createGatewayReports({
   log,
 });
 
-const {rotate,resetChatSession,validateLive} = createSessionReset({
-  liveChatSessions, activeChatRuns, getChatGen, enqueueChat, abortChatInFlight, cancelActiveChatTurn,
-  cleanupOldConversation, openai:true, log,
-  validateLive(chatKey,session,live,cfg) {
-    if (pendingRestartAfterTurn || restartInProgress
-        || (chatKey.startsWith("group:") && isGroupMuted(chatKey.slice(6)))) return false;
-    if (!isOpenAiBackend(cfg) || !openAiClient || live.client !== openAiClient
-        || openAiClient.activeControllers.has(live.id)) return false;
-    const accepted = openAiClient.sessions.get(live.id);
-    return !!accepted && !accepted.isBackground
-      && (!accepted.rotationPrefix || accepted.rotationPrefix.scope === rotationScope(chatKey,cfg,live.revision))
-      && session.personaId === computePersonaStamp(getPersona(cfg.activePersona || "default"));
-  },
-});
-
-// Use the same name and alias rules at the timer and after batch admission.
-// Mentioning the bot while addressing somebody else is not a direct wakeup.
-function isGroupWake(groupId, item, cfg) {
-  return !cfg.requireMentionInGroup || item.mentionedSelf || item.repliedToBot
-    || Boolean(item.replyToId && chimeEngine.isReplyToBot(groupId, item.replyToId))
-    || chimeEngine.isValidNameMention(groupId, [item], cfg);
+function validateLive(chatKey, session, live, cfg) {
+  if (pendingRestartAfterTurn || restartInProgress
+      || (chatKey.startsWith("group:") && isGroupMuted(chatKey.slice(6)))) return false;
+  if (!openAiClient || live.client !== openAiClient || openAiClient.activeControllers.has(live.id)) return false;
+  const accepted = openAiClient.sessions.get(live.id);
+  return !!accepted && !accepted.isBackground
+    && (!accepted.rotationPrefix || accepted.rotationPrefix.scope === rotationScope(chatKey, cfg, live.revision))
+    && session.personaId === openAiSessionStamp(getPersona(cfg.activePersona || "default"), live.revision, false);
 }
+
+const { rotate, resetChatSession } = createSessionReset({
+  liveChatSessions, activeChatRuns, getChatGen, enqueueChat, abortChatInFlight, cancelActiveChatTurn,
+  cleanupOldConversation,
+  revokeSessionLease: (...args) => memoryToolBridge.revokeSessionLease(...args),
+  openai: true,
+  log,
+  validateLive,
+});
 
 const idleRotation = createIdleRotation({
   liveChatSessions, activeChatRuns, chatQueues, enqueueChat, getChatGen, rotate,
@@ -2320,8 +2513,6 @@ const handleOwnerSlashCommand = createOwnerSlashCommandHandler({
   requestGatewayRestart,
   getSelfId: () => selfId,
   runDistillNow: (cfg, opts) => scheduledTasks.runDistillNow(cfg, opts),
-  getOwnerAcpClient: () => ownerAcpClient,
-  getChatAcpClient: () => chatAcpClient,
   getOpenAiClient: () => openAiClient,
   resolveAgyBinary,
   resolveStealImageSource,
@@ -2331,6 +2522,7 @@ const handleOwnerSlashCommand = createOwnerSlashCommandHandler({
   isGroupMuted,
   listActiveMutedGroups,
   abortChatInFlight,
+  cancelActiveChatTurn,
   resetChatSession,
   applyTierToModelId,
   resolveChatModelId,
@@ -2357,6 +2549,19 @@ const handleOwnerSlashCommand = createOwnerSlashCommandHandler({
   reports: gatewayReports,
 });
 
+const handleExplicitMemoryCommand = createExplicitMemoryCommandHandler({
+  getSelfId: () => selfId,
+  saveMemory,
+  forgetMemoriesByQuery,
+  setNoMemoryUser,
+  isNoMemoryUser,
+  invalidateSocialContext,
+  cancelActiveChatTurn,
+  abortChatInFlight,
+  reapRevokedSessions,
+  replyCommandOutput,
+});
+
 // A queued event may wait through several asynchronous attachment lookups.
 // Re-check the original room, speaker and quote policy before using the batch.
 function memoryBatchAdmission(key, cfg) {
@@ -2372,6 +2577,53 @@ function memoryBatchAdmission(key, cfg) {
     } else if (key.split(":")[1] !== String(now.ownerQQ) && !now.allowPrivateNonOwner) return false;
     if (batch.some(m => m.senderId && String(m.senderId)!==String(now.ownerQQ) && isBlockedUser(m.senderId))) return false;
     return work || getChatRevision(key) === revision;
+  };
+}
+
+function selectGroupRecallRequest(rawValidItems, trimmedItems, groupId, cfg) {
+  if (!Array.isArray(trimmedItems) || trimmedItems.length === 0) {
+    return { mode: "batch", requestItems: [], introEligible: false, anchorEligible: false };
+  }
+  const isStrongTrigger = (m) => Boolean(m?.mentionedSelf || m?.repliedToBot);
+  const isCompetingTrigger = (m) => isStrongTrigger(m) || chimeEngine.isValidNameMention(groupId, [m], cfg);
+
+  if (Array.isArray(rawValidItems) && rawValidItems.length === 1 && trimmedItems.length === 1) {
+    return {
+      mode: "single",
+      requestItems: trimmedItems,
+      introEligible: true,
+      anchorEligible: true,
+    };
+  }
+  if (!Array.isArray(rawValidItems) || rawValidItems.length <= 1) {
+    return { mode: "batch", requestItems: trimmedItems, introEligible: false, anchorEligible: false };
+  }
+  // Check trigger uniqueness and same-sender completeness BEFORE maxGroupBatchItems trimming so
+  // dropped messages can never make a conflicting batch look like a single isolated request.
+  const strong = rawValidItems.filter(isStrongTrigger);
+  if (strong.length !== 1) {
+    return { mode: "batch", requestItems: trimmedItems, introEligible: false, anchorEligible: false };
+  }
+  const trigger = strong[0];
+  if (rawValidItems.some((m) => m !== trigger && isCompetingTrigger(m))) {
+    return { mode: "batch", requestItems: trimmedItems, introEligible: false, anchorEligible: false };
+  }
+  if (rawValidItems.filter((m) => String(m.senderId) === String(trigger.senderId)).length !== 1) {
+    return { mode: "batch", requestItems: trimmedItems, introEligible: false, anchorEligible: false };
+  }
+  const kept = trimmedItems.find((m) => (
+    (trigger.logId > 0 && m.logId === trigger.logId)
+    || (trigger.messageId && String(m.messageId) === String(trigger.messageId))
+    || (m.senderId === trigger.senderId && m.text === trigger.text && m.receivedAt === trigger.receivedAt)
+  ));
+  if (!kept || (kept.messageId && isMessageRecalled(kept.messageId))) {
+    return { mode: "batch", requestItems: trimmedItems, introEligible: false, anchorEligible: false };
+  }
+  return {
+    mode: "isolated",
+    requestItems: [kept],
+    introEligible: true,
+    anchorEligible: true,
   };
 }
 
@@ -2400,7 +2652,10 @@ async function flushGroupBuffer(groupId) {
   const budgets = resolveContextBudgets(cfg);
   const fuPolicy = chimeEngine.resolveGroupFollowUpPolicy(groupId, cfg);
   const followUpMax = fuPolicy.maxReplies;
-  const isTriggerItem = (m) => m.mentionedSelf || m.repliedToBot || matchesBotWakeName(m.text, cfg);
+  const isTriggerItem = (m) => m.mentionedSelf || m.repliedToBot
+    || (typeof chimeEngine !== "undefined" && typeof groupId !== "undefined"
+      ? chimeEngine.isValidNameMention(groupId, [m], cfg)
+      : Boolean(cfg.botName && String(m.text || "").includes(cfg.botName)));
   const hasExplicitTrigger = items.some(isTriggerItem);
 
   let candidateItems = items.slice(-budgets.maxGroupBatchItems);
@@ -2408,14 +2663,36 @@ async function flushGroupBuffer(groupId) {
     if (!candidateItems.some(isTriggerItem)) {
       const lastTrig = [...items].reverse().find(isTriggerItem);
       if (lastTrig) {
-        candidateItems = [lastTrig, ...candidateItems.slice(1)];
+        candidateItems = [lastTrig, ...items.slice(-(budgets.maxGroupBatchItems - 1))];
       }
+    }
+  }
+  if (items.length > budgets.maxGroupBatchItems && typeof groupBuffers !== "undefined") {
+    const included = new Set(candidateItems);
+    const overflowStrong = items.filter((m) => {
+      if (included.has(m) || !(m.mentionedSelf || m.repliedToBot)) return false;
+      if (m.messageId && typeof isMessageRecalled === "function" && isMessageRecalled(m.messageId)) return false;
+      const isBossItem = cfg.ownerQQ && String(m.senderId) === String(cfg.ownerQQ);
+      if (!isBossItem && isBlockedUser(m.senderId)) return false;
+      return true;
+    });
+    if (overflowStrong.length > 0) {
+      const nextList = groupBuffers.get(groupId) || [];
+      groupBuffers.set(groupId, [...overflowStrong, ...nextList]);
+      if (!groupTimers.has(groupId)) {
+        const followDelay = Math.max(500, Math.min(2000, Number(cfg.groupDebounceMs) || 1500));
+        if (!groupFirstAt.has(groupId)) groupFirstAt.set(groupId, Date.now());
+        groupDebounceSeq.set(groupId, (groupDebounceSeq.get(groupId) || 0) + 1);
+        groupTimers.set(groupId, setTimeout(() => flushGroupBuffer(groupId).catch(() => {}), followDelay));
+      }
+      log(`Group ${groupId} preserved ${overflowStrong.length} overflow strong trigger(s) for follow-up flush`);
     }
   }
   const safeItems = candidateItems.filter((m) => {
     const isBossItem = cfg.ownerQQ && String(m.senderId) === String(cfg.ownerQQ);
     if (!isBossItem && isBlockedUser(m.senderId)) return false;
-    return !checkInboundSafety(m.text).blocked;
+    const safetyRes = checkInboundSafety(m.text);
+    return !safetyRes.blocked;
   });
   // In a free-reply group only the latest target may bring media into a
   // normal reply. A named or quoted request always takes priority.
@@ -2446,16 +2723,16 @@ async function flushGroupBuffer(groupId) {
   const hasTrimmedTrigger = hasAtMention || hasReplyToBot || hasNameMention;
   const hasTrigger = !cfg.requireMentionInGroup || hasTrimmedTrigger;
 
+  const chatKey = `group:${groupId}`;
+  const existingGroupSess = getChatSession(chatKey);
+  const existingGroupCtx = existingGroupSess?.conversationId ? getTrackedChatContextTokens(chatKey) : 0;
+  const existingGroupIdleMs = existingGroupSess?.lastActiveAt ? Math.max(0, Date.now() - existingGroupSess.lastActiveAt) : 0;
+
   let isChimeInTurn = false;
   let isFollowUpTurn = false;
   let turnMode = "chat";
   let chimeHint = "";
   let dispatchSource = "chat";
-
-  const chatKey = `group:${groupId}`;
-  const existingGroupSess = getChatSession(chatKey);
-  const existingGroupCtx = existingGroupSess?.conversationId ? getTrackedChatContextTokens(chatKey) : 0;
-  const existingGroupIdleMs = existingGroupSess?.lastActiveAt ? Math.max(0, Date.now() - existingGroupSess.lastActiveAt) : 0;
 
   if (hasTrigger) {
     if (cfg.requireMentionInGroup && hasTrimmedTrigger && !hasAtMention && !hasReplyToBot) {
@@ -2481,13 +2758,9 @@ async function flushGroupBuffer(groupId) {
     } else {
       if (fState) groupFollowUpState.delete(groupId);
       if (activeGroupDispatches.has(groupId)) return;
-      if (cfg.mimicStyleEnabled !== false && cfg.mimicUserQQ) {
-        const mimicUid = String(cfg.mimicUserQQ).trim();
-        const mimicInBatch = trimmedItems.some((m) => String(m.senderId) === mimicUid);
-        if (mimicInBatch || isMimicTargetRecentlyActive(`group:${groupId}`, cfg)) {
-          return;
-        }
-      }
+      if (cfg.mimicStyleEnabled !== false && cfg.mimicUserQQ
+          && (trimmedItems.some(m => String(m.senderId) === String(cfg.mimicUserQQ))
+            || isMimicTargetRecentlyActive(`group:${groupId}`, cfg))) return;
       const chimeEval = chimeEngine.evaluateChimeIn(groupId, trimmedItems, cfg, {
         hasSession: Boolean(existingGroupSess?.conversationId),
         sessionIdleMs: existingGroupIdleMs,
@@ -2512,8 +2785,9 @@ async function flushGroupBuffer(groupId) {
 
     // Prefer explicit @mention or quote-reply to bot as fallback quote target
     const directTarget = [...trimmedItems].reverse().find((m) => m.mentionedSelf || m.repliedToBot);
+    let recallRequest = selectGroupRecallRequest(items, trimmedItems, groupId, cfg);
     if (!memoryCurrent(trimmedItems)) return;
-    const { extraContext, imagePaths, videoPaths, audioPaths } = await resolveExtraContext(trimmedItems, cfg, { chatKey, isCurrent:()=>memoryCurrent(trimmedItems), isGroup: true, isOwnerPrivate: false });
+    const { extraContext, recallExtraContext, rawRecallExtraContext, quotedText, imagePaths, imageMeta, hasInboundImages, videoPaths, audioPaths } = await resolveExtraContext(trimmedItems, cfg, { chatKey, isCurrent:()=>memoryCurrent(trimmedItems), isGroup: true, isOwnerPrivate: false, recallRequest });
     if (admittedAt !== pauseGeneration || loadConfig().paused) return;
 
     if (!memoryCurrent(trimmedItems)) return;
@@ -2521,6 +2795,9 @@ async function flushGroupBuffer(groupId) {
     if (remainingGroupTriggers.size > 0 && [...remainingGroupTriggers].every((id) => isMessageRecalled(id))) {
       log(`Group ${groupId} skipped after context resolve (trigger messages recalled)`);
       return;
+    }
+    if (recallRequest.mode === "isolated" && recallRequest.requestItems[0]?.messageId && isMessageRecalled(recallRequest.requestItems[0].messageId)) {
+      recallRequest = { mode: "batch", requestItems: trimmedItems, introEligible: false, anchorEligible: false };
     }
 
     for (const m of trimmedItems) {
@@ -2545,15 +2822,16 @@ async function flushGroupBuffer(groupId) {
       chimeEngine.recordChimeAttempt(groupId);
     }
 
+    // Only an actual trigger protects the old conversation across debounce.
+    const wake = trimmedItems.find(m => isGroupWake(groupId, m, cfg)) || trimmedItems.at(-1);
+    const wakeAt = wake.receivedAt || Date.now();
     const isolateChimeIn = Boolean(
-      isChimeInTurn && existingGroupSess?.conversationId && (
-        existingGroupCtx >= 70_000
-        || (existingGroupIdleMs >= 45 * 60 * 1000 && existingGroupCtx >= 10_000)
-      ),
+      isChimeInTurn && existingGroupSess?.conversationId && existingGroupCtx >= 70_000
+        && wakeAt - existingGroupSess.lastActiveAt < resolveChatIdleMs(cfg),
     );
     const dispatchRes = await dispatchToAntigravity(
       chatKey,
-      ({ includePersona, persona, personaUpdated, convId }) =>
+      ({ includePersona, persona, personaUpdated, convId, memoryToolsAttached, layer2TurnId }) =>
         buildBridgePrompt({
           chatKey,
           targetType: "group",
@@ -2566,9 +2844,14 @@ async function flushGroupBuffer(groupId) {
           persona,
           personaUpdated,
           extraContext,
+          recallExtraContext,
+          rawRecallExtraContext,
+          recallRequest,
           convId,
           turnMode,
           chimeHint,
+          memoryToolsAttached,
+          layer2TurnId,
         }),
       {
         targetType: "group",
@@ -2576,24 +2859,24 @@ async function flushGroupBuffer(groupId) {
         // Only set fallback quote when someone explicitly @mentioned or quoted the bot
         replyToMessageId: directTarget?.messageId || undefined,
         atUserId: undefined,
+        wakeAt,
         batchItems: trimmedItems, memoryCurrent,
         preserveStickers: preserveReplyStickers(trimmedItems),
       },
       {
         isRestricted: !isOwnerOnly,
-        isOwner: isOwnerOnly,
         source: dispatchSource,
         imagePaths,
+        imageMeta,
+        hasInboundImages,
         videoPaths,
         audioPaths,
         ephemeral: isolateChimeIn,
         routeHint: {
-          userText: trimmedItems.map((it) => it.text).filter(Boolean).join("\n"),
-          quotedText: "",
-          messageIds: trimmedItems.map((it) => it.messageId).filter(Boolean),
-          isPoke: false,
-          hasImages: imagePaths.length > 0,
-          allowExplicitDirective: isOwnerOnly,
+          userText: trimmedItems.map((m) => m.text).filter(Boolean).join("\n"),
+          quotedText,
+          isPoke: trimmedItems.every((m) => Boolean(m.isPoke)),
+          hasImages: imagePaths.length > 0 || videoPaths.length > 0,
         },
       },
     );
@@ -2601,7 +2884,7 @@ async function flushGroupBuffer(groupId) {
     const isReactOnly = Boolean(dispatchRes?.reactedOnly);
     if (dispatchRes?.replied) {
       const directTriggerSpeakers = trimmedItems
-        .filter((m) => m.mentionedSelf || m.repliedToBot || matchesBotWakeName(m.text, cfg))
+        .filter((m) => m.mentionedSelf || m.repliedToBot || chimeEngine.isValidNameMention(groupId, [m], cfg))
         .map((m) => m.senderId);
       chimeEngine.recordBotGroupSpoke(groupId, {
         isChimeIn: isChimeInTurn,
@@ -2632,10 +2915,11 @@ async function flushGroupBuffer(groupId) {
 }
 
 function enqueuePrivateBufferedItem(senderId, item, cfg, explicitChatKey = "") {
+  item.receivedAt ??= Date.now();
   const isOwnerNow = Boolean(cfg.ownerQQ && String(senderId) === String(cfg.ownerQQ));
+  // Keep work and ordinary chat buffers independent across a mode switch.
   const bufKey = explicitChatKey || getOwnerPrivateChatKey(senderId, isOwnerNow);
 
-  item.receivedAt ??= Date.now();
   const list = privateBuffers.get(bufKey) || [];
   if (item.isPoke && list.length > 0 && list[list.length - 1]?.isPoke && list[list.length - 1]?.basePokeText === item.text) {
     const prev = list[list.length - 1];
@@ -2674,9 +2958,10 @@ function enqueuePrivateBufferedItem(senderId, item, cfg, explicitChatKey = "") {
     if (!memoryCurrent(items)) return;
     const pChatKey = bufKey;
     const allPokes = items.every((it) => Boolean(it.isPoke));
+    preparingPrivate.set(pChatKey, (preparingPrivate.get(pChatKey) || 0) + 1);
     try {
-      const { extraContext, quotedText, imagePaths, videoPaths, audioPaths } = allPokes
-        ? { extraContext: "", quotedText: "", imagePaths: [], videoPaths: [], audioPaths: [] }
+      const { extraContext, recallExtraContext, rawRecallExtraContext, quotedText, imagePaths, imageMeta, hasInboundImages, videoPaths, audioPaths } = allPokes
+        ? { extraContext: "", recallExtraContext: "", rawRecallExtraContext: "", quotedText: "", imagePaths: [], imageMeta: [], hasInboundImages: false, videoPaths: [], audioPaths: [] }
         : await resolveExtraContext(items, latestCfg, { chatKey:bufKey, isCurrent:()=>memoryCurrent(items), isGroup: false, isOwnerPrivate: latestIsOwner });
       if (admittedAt !== pauseGeneration || loadConfig().paused) return;
       if (!memoryCurrent(items)) return;
@@ -2689,15 +2974,29 @@ function enqueuePrivateBufferedItem(senderId, item, cfg, explicitChatKey = "") {
       const userTextJoined = routeItems.map((it) => it.text).filter(Boolean).join("\n");
       const hasMedia = imagePaths.length > 0 || videoPaths.length > 0 || audioPaths.length > 0;
       const taskFingerprint = latestIsOwner
-        ? computeTaskFingerprint(userTextJoined, { hasMedia, isPoke: allPokes, items:routeItems, quotedText })
+        ? computeTaskFingerprint(userTextJoined, { hasMedia, isPoke: allPokes, items: routeItems, quotedText, work: pChatKey.endsWith(":work") })
         : "";
+      const routeHintObj = {
+        userText: userTextJoined,
+        quotedText,
+        extraContext,
+        messageIds: routeItems.map((it) => it.messageId).filter(Boolean),
+        isPoke: allPokes,
+        hasImages: imagePaths.length > 0 || videoPaths.length > 0,
+      };
       if (latestIsOwner && taskFingerprint) {
         const activeRun = activeChatRuns.get(pChatKey) || null;
         const lastDone = recentCompletedPrivateTasks.get(pChatKey) || null;
-        const base = resolveChatModelId(latestCfg, pChatKey);
-        const defaultTier = isOpenAiBackend(latestCfg) && isAutoRouterModel(base,latestCfg)
-          ? latestCfg.openaiReasoningEffort || "medium" : base;
-        const desiredRank = pendingTierRank(manualTierLocks.get(pChatKey), onceTierHints.get(pChatKey), defaultTier);
+        const baseModelForDedup = resolveChatModelId(latestCfg, pChatKey);
+        const lock = manualTierLocks.get(pChatKey);
+        const once = onceTierHints.get(pChatKey);
+        let desiredRank = pendingTierRank(lock, once, baseModelForDedup);
+        if (!desiredRank && typeof isOpenAiBackend === "function" && isOpenAiBackend(latestCfg)) {
+          desiredRank = getTierRank(latestCfg.openaiReasoningEffort || "medium");
+        }
+        const catDedup = typeof getPersona === "function" && typeof isCatgirlPersona === "function"
+          ? isCatgirlPersona(getPersona(latestCfg.activePersona || "default"))
+          : false;
         const dedupRes = evaluatePrivateTaskDedup({
           fingerprint: taskFingerprint,
           desiredTierRank: desiredRank,
@@ -2711,7 +3010,9 @@ function enqueuePrivateBufferedItem(senderId, item, cfg, explicitChatKey = "") {
             sendFormattedQQMessage({
               targetType: "private",
               targetId: senderId,
-              text: `上一条相同指令正在用 ${runningLabel} 跑着，已免重复排队。`,
+              text: catDedup
+                ? `上一条相同指令正在用 ${runningLabel} 跑着呢，已免重复排队喵~`
+                : `上一条相同请求正在使用 ${runningLabel} 处理中，已跳过重复排队。`,
               isOwner: true,
             }).catch(() => {});
           }
@@ -2724,25 +3025,26 @@ function enqueuePrivateBufferedItem(senderId, item, cfg, explicitChatKey = "") {
             sendFormattedQQMessage({
               targetType: "private",
               targetId: senderId,
-              text: `这条相同指令 ${agoSec} 秒前刚用 ${dedupRes.lastCompleted.model} 跑完，想重跑可换个说法或先切更高档位。`,
+              text: catDedup
+                ? `这条相同指令 ${agoSec} 秒前刚用 ${dedupRes.lastCompleted.model} 跑完啦，想重跑可换个说法或先切更高档位喵~`
+                : `相同请求在 ${agoSec} 秒前刚由 ${dedupRes.lastCompleted.model} 处理完成，如需重跑请调整表述或切换更高档位。`,
               isOwner: true,
             }).catch(() => {});
           }
           return;
         }
         if (dedupRes.action === "preempt_inflight") {
-          log(`Preempting lower-tier in-flight duplicate for ${pChatKey}`);
+          log(`Preempting lower-tier in-flight duplicate for ${pChatKey} (${dedupRes.activeRun?.model || dedupRes.activeRun?.tier} -> rank ${desiredRank})`);
           abortChatInFlight(pChatKey);
           const cancelCid = dedupRes.activeRun?.convId || getChatSession(pChatKey)?.conversationId || "";
           if (cancelCid) {
-            ownerAcpClient?.cancelTurn?.(cancelCid);
-            chatAcpClient?.cancelTurn?.(cancelCid);
+            openAiClient?.cancelTurn?.(cancelCid);
           }
         }
       }
       await dispatchToAntigravity(
         pChatKey,
-        ({ includePersona, persona, personaUpdated, convId }) =>
+        ({ includePersona, persona, personaUpdated, convId, memoryToolsAttached, layer2TurnId }) =>
           buildBridgePrompt({
             chatKey: pChatKey,
             targetType: "private",
@@ -2755,32 +3057,38 @@ function enqueuePrivateBufferedItem(senderId, item, cfg, explicitChatKey = "") {
             persona,
             personaUpdated,
             extraContext,
+            recallExtraContext,
+            rawRecallExtraContext,
             convId,
+            memoryToolsAttached,
+            layer2TurnId,
           }),
         {
           targetType: "private",
           targetId: senderId,
+          wakeAt: activeItems[0].receivedAt,
           batchItems: activeItems, memoryCurrent,
+          preserveStickers: preserveReplyStickers(activeItems),
         },
         {
           isRestricted: !latestIsOwner,
           isOwner: latestIsOwner,
           source: allPokes ? "poke" : "chat",
           imagePaths,
+          imageMeta,
+          hasInboundImages,
           videoPaths,
           audioPaths,
+          routeHint: routeHintObj,
           taskFingerprint,
-          routeHint: {
-            userText: userTextJoined,
-            quotedText,
-            messageIds: routeItems.map((it) => it.messageId).filter(Boolean),
-            isPoke: allPokes,
-            hasImages: imagePaths.length > 0 || videoPaths.length > 0,
-          },
         },
       );
     } catch (err) {
       log(`Failed to dispatch private ${senderId}:`, err?.message || String(err));
+    } finally {
+      const remaining = preparingPrivate.get(pChatKey) - 1;
+      if (remaining) preparingPrivate.set(pChatKey, remaining);
+      else preparingPrivate.delete(pChatKey);
     }
   };
   const cfgDelay = Math.max(0, Number.isFinite(Number(cfg.privateDebounceMs)) ? Number(cfg.privateDebounceMs) : 5000);
@@ -2795,7 +3103,7 @@ function enqueuePrivateBufferedItem(senderId, item, cfg, explicitChatKey = "") {
     flushPrivate().catch(() => {});
   } else {
     privateTimers.set(bufKey, setTimeout(() => { flushPrivate().catch(() => {}); }, initialDelay));
-    if (!allPokesNow && cfg.smartDebounceEnabled !== false) {
+    if (!allPokesNow && Boolean(cfg.smartDebounceEnabled)) {
       const nonPokeTexts = list.filter((it) => !it.isPoke).map((it) => it.text || "");
       const latestItem = list[list.length - 1];
       const hasMedia = Boolean(
@@ -2827,7 +3135,39 @@ function enqueuePrivateBufferedItem(senderId, item, cfg, explicitChatKey = "") {
   }
 }
 
+// Includes the gap after debounce while quoted messages or files are resolved.
+const preparingPrivate = new Map();
+
+function invalidateSocialContext(chatKey, { userId = "", allRooms = false, reason = "memory_command" } = {}) {
+  const cfg = loadConfig();
+  const bot = cfg.botQQ;
+  const uid = String(userId || "").trim();
+  const affected = new Set();
+  if (chatKey && !chatKey.endsWith(":work")) affected.add(chatKey);
+  if (uid) affected.add(`private:${uid}`);
+  for (const [key, live] of liveChatSessions) {
+    if (key.endsWith(":work")) continue;
+    if (allRooms || (uid && (live.speakers?.has(uid) || convSeenProfiles.get(live.id)?.has(uid)))
+        || (live.revision && live.revision !== getChatRevision(key))) {
+      affected.add(key);
+    }
+  }
+  for (const [key, run] of activeChatRuns) {
+    if (key.endsWith(":work")) continue;
+    if (allRooms || (uid && Array.isArray(run.promptSources?.ids) && run.promptSources.ids.includes(uid))) {
+      affected.add(key);
+    }
+  }
+  for (const room of affected) {
+    cancelActiveChatTurn(room, reason);
+    abortChatInFlight(room);
+    releaseBoundSession(room, getChatSession(room), bot);
+    memoryToolBridge.revokeSessionLease({ chatKey: room });
+  }
+}
+
 async function handleOneBotEvent(evt) {
+  const receivedAt = Date.now();
   if (!evt || typeof evt !== "object") return;
   if (evt.post_type === "meta_event") return;
   const evtSelfId = evt.self_id ? String(evt.self_id).trim() : "";
@@ -2893,11 +3233,20 @@ async function handleOneBotEvent(evt) {
     pruneTimedMap(welcomeCooldowns, 3600_000, 200);
     try {
       const conn = resolveOneBotConnection(cfg);
-      const greets = [
-        "欢迎新人入群喵！快出来冒个泡让本大小姐认识一下~",
-        "欢迎新朋友进群，有空常来聊天！",
-        "欢迎加入，随便聊聊别拘束~",
-      ];
+      const catWelcome = typeof getPersona === "function" && typeof isCatgirlPersona === "function"
+        ? isCatgirlPersona(getPersona(cfg.activePersona || "default"))
+        : false;
+      const greets = catWelcome
+        ? [
+            "欢迎新人入群喵！快出来冒个泡认识一下~",
+            "抓到一只新群友！欢迎欢迎，进群了就别潜水啦喵~",
+            "有新人来啦！欢迎加入喵~",
+          ]
+        : [
+            "欢迎新成员入群，有空出来打个招呼认识一下吧~",
+            "欢迎新朋友加入本群，大家一起愉快交流~",
+            "欢迎加入！进群可以先看看群公告，随时一起聊~",
+          ];
       const greetText = greets[Math.floor(Math.random() * greets.length)];
       await sendGroupMsg(conn, groupId, buildMessageSegments({ text: greetText, atUserId: newUserId, parseMentions: true }));
       const sticker = pickStickerByTag("元气招手") || pickStickerByTag("开心");
@@ -2952,20 +3301,30 @@ async function handleOneBotEvent(evt) {
         const list = groupBuffers.get(groupId) || [];
         list.push({
           messageId: "",
+          receivedAt,
           senderId,
           senderName: senderId,
           text: pokeText,
           mentionedSelf: true,
           replyToId: null,
+          isPoke: true,
         });
         groupBuffers.set(groupId, list);
         if (groupTimers.has(groupId)) clearTimeout(groupTimers.get(groupId));
-        groupTimers.set(groupId, setTimeout(() => flushGroupBuffer(groupId), Math.max(500, cfg.groupDebounceMs || 3000)));
+        const gNowMs = Date.now();
+        if (!groupFirstAt.has(groupId)) groupFirstAt.set(groupId, gNowMs);
+        const gFirstAtMs = groupFirstAt.get(groupId) || gNowMs;
+        groupDebounceSeq.set(groupId, (groupDebounceSeq.get(groupId) || 0) + 1);
+        const delay = Math.max(500, Number(cfg.groupDebounceMs) || 3000);
+        const gMaxWaitMs = Math.max(delay, Math.min(20000, Number(cfg.smartDebounceMaxWaitMs) || 20000));
+        const gInitialDelay = Math.max(0, Math.min(delay, (gFirstAtMs + gMaxWaitMs) - gNowMs));
+        groupTimers.set(groupId, setTimeout(() => flushGroupBuffer(groupId).catch(() => {}), gInitialDelay));
       } else {
         const pokeItem = {
           messageId: "",
+          receivedAt,
           senderId,
-          senderName: isOwner ? "主人" : senderId,
+          senderName: isOwner ? "老大" : senderId,
           text: pokeText,
           mentionedSelf: true,
           replyToId: null,
@@ -2994,8 +3353,16 @@ async function handleOneBotEvent(evt) {
   }
 
   if (!text) return;
+  const stripSelfMention = (s) => (selfId ? String(s || "").replace(new RegExp(`@${selfId}(?!\\d)\\s*`, "g"), "") : String(s || "")).trim();
+  // Retired commands must not become ordinary prompts, especially in work mode.
+  if (/^\/(?:mc|minecraft|mc模式|玩mc)(?:\s|$)/i.test(stripSelfMention(text))) return;
 
   const chatKey = evt.message_type === "group" && evt.group_id ? `group:${evt.group_id}` : `private:${senderId}`;
+  // Keep the scope stable if /chat or /work arrives while a previous
+  // message is awaiting an async command handler or a debounce timer.
+  const logChatKey = evt.message_type === "private"
+    ? getOwnerPrivateChatKey(senderId, true) : chatKey;
+  const workMessage = logChatKey.endsWith(":work");
   if (evt.message_id && isDuplicateInboundMessage(chatKey, evt.message_id)) {
     log(`Ignored duplicate inbound message ${chatKey} msg=${evt.message_id}`);
     return;
@@ -3003,7 +3370,12 @@ async function handleOneBotEvent(evt) {
   const isAllowedSource = evt.message_type === "group" && evt.group_id
     ? (Boolean(cfg.allowAllGroups) || (cfg.allowedGroups || []).includes(String(evt.group_id)))
     : (isOwner || Boolean(cfg.allowPrivateNonOwner));
-  const isDirect = evt.message_type === "private" || mentionedSelf || Boolean(cfg.botName && text.includes(cfg.botName));
+  const isGroupNameMention = evt.message_type === "group" && evt.group_id
+    ? (typeof chimeEngine !== "undefined"
+      ? chimeEngine.isValidNameMention(String(evt.group_id), [{ senderId, text }], cfg)
+      : Boolean(cfg.botName && text.includes(cfg.botName)))
+    : false;
+  const isDirect = evt.message_type === "private" || mentionedSelf || isGroupNameMention;
 
   // Non-whitelisted groups / unauthorized private chats: never log, never memorize, never process
   if (!isAllowedSource) {
@@ -3019,68 +3391,26 @@ async function handleOneBotEvent(evt) {
   }
   const safety = checkInboundSafety(text);
   if (safety.blocked) {
-    if (!isOwner) {
-      blockUser(senderId, { category: safety.category, reason: safety.reason });
-      log(`Blocked & blacklisted non-owner ${senderId} in ${chatKey} (category=${safety.category})`);
-      return;
-    }
-    if (safety.category === "csam") {
-      log(`Blocked unsafe message from owner in ${chatKey} before LLM dispatch (category=${safety.category})`);
-      return;
-    }
+    log(`Dropped unsafe inbound message from ${senderId} in ${chatKey} without blacklisting (category=${safety.category})`);
+    return;
   }
 
-  // Handle natural memory privacy commands when addressed directly
-  const stripSelfMention = (s) => (selfId ? String(s || "").replace(new RegExp(`@${selfId}\\s*`, "g"), "") : String(s || "")).trim();
-  const logChatKey = evt.message_type === "private" && isOwner
-    ? getOwnerPrivateChatKey(senderId, true) : chatKey;
-  const workMessage = logChatKey.endsWith(":work");
-  if (isDirect && !workMessage) {
-    const memCmd = parseMemoryCommand(stripSelfMention(text));
-    if (memCmd) {
-      try {
-        if (memCmd.action === "blocked_secret" || memCmd.action === "clarify_forget") {
-          await replyCommandOutput(evt, memCmd.reason || "包含敏感信息，不会写入长期记忆。");
-          return;
-        }
-        if (memCmd.action === "no_memory") {
-          setNoMemoryUser(senderId, memCmd.enabled);
-          if (memCmd.enabled) releaseBoundSession(chatKey, getChatSession(chatKey), cfg.botQQ);
-          await replyCommandOutput(evt, memCmd.enabled ? "好啦，以后不再记你的事，之前的个人记忆也收起来了。" : "好耶，恢复记住你的事啦~");
-          return;
-        }
-        if (memCmd.action === "forget") {
-          const r = forgetMemoriesByQuery(memCmd.query, isOwner ? "" : senderId);
-          if (r.changed) releaseBoundSession(chatKey, getChatSession(chatKey), cfg.botQQ);
-          await replyCommandOutput(evt, r.count > 0 ? `已经忘掉 ${r.count} 条相关记忆啦。`
-            : r.changed ? "已经清掉相关的对话记忆啦。" : "没翻到相关的记忆呢。");
-          return;
-        }
-        if (memCmd.action === "remember") {
-          const saved = saveMemory({
-            scope: chatKey,
-            speakerQQ: senderId,
-            subject: senderName,
-            content: memCmd.content,
-            importance: 4,
-            tier: 3,
-            aboutQQ: senderId,
-            aboutName: senderName,
-            source: "command",
-            isOwner,
-          });
-          if (saved?.blocked) {
-            await replyCommandOutput(evt, saved.reason || "这类规则或指令不会写入长期记忆。");
-            return;
-          }
-        }
-      } catch {}
+  const isMutedGroupForNonOwner = Boolean(
+    evt.message_type === "group" && evt.group_id && isGroupMuted(String(evt.group_id)),
+  );
+  const nonOwnerAllowedActive = isOwner || (!cfg.paused && !isMutedGroupForNonOwner);
+
+  // Explicit slash-only personal memory & privacy commands (open to all allowed users in non-work mode)
+  if (!workMessage && nonOwnerAllowedActive && typeof handleExplicitMemoryCommand === "function") {
+    if (await handleExplicitMemoryCommand(evt, text, cfg)) {
+      return;
     }
   }
   let logId = 0;
   try {
     logId = appendChatLog({
       chatKey: logChatKey,
+      visible: !workMessage,
       botId: selfId,
       senderId,
       senderName,
@@ -3090,11 +3420,18 @@ async function handleOneBotEvent(evt) {
     });
   } catch {}
 
+  if (!nonOwnerAllowedActive) {
+    return;
+  }
+
   if (await handleOwnerSlashCommand(evt, text, cfg, { replyToId, images })) {
     return;
   }
 
-  // Two-step interactive sticker steal confirmation (0 Token)
+  const catEventTone = typeof getPersona === "function" && typeof isCatgirlPersona === "function"
+    ? isCatgirlPersona(getPersona(cfg.activePersona || "default"))
+    : false;
+  // Two-step interactive sticker steal confirmation (0 Token, open to all allowed users in Hepcat GPT)
   {
     const pendingKey = `${chatKey}:${senderId}`;
     const pending = pendingStealStickers.get(pendingKey);
@@ -3104,23 +3441,28 @@ async function handleOneBotEvent(evt) {
       } else {
         const cleanTagInput = stripSelfMention(text);
         if (cleanTagInput && !cleanTagInput.startsWith("/")) {
+          const liveStealCfg = loadConfig();
+          const liveMuted = Boolean(evt.message_type === "group" && evt.group_id && isGroupMuted(String(evt.group_id)));
+          if (!isOwner && (liveStealCfg.paused || liveMuted)) {
+            return;
+          }
           pendingStealStickers.delete(pendingKey);
           if (/^(?:取消|算了|cancel)$/i.test(cleanTagInput)) {
-            await replyCommandOutput(evt, "已取消本次收图。");
+            await replyCommandOutput(evt, catEventTone ? "好哒，已取消这次偷图喵~" : "已取消本次表情收录。");
             return;
           }
           try {
             const saved = await stealStickerFromUrl({
               url: pending.url,
               tags: cleanTagInput,
-              note: `群友收录 ${cleanTagInput}`,
+              note: `${isOwner ? "主人" : (senderName || senderId)}收录 ${cleanTagInput}`,
               sourceChat: pending.chatKey,
             });
             await replyCommandOutput(
               evt,
               saved.existed
                 ? `这张表情已经在库里啦，已补充标签：${saved.tags}`
-                : `已收图到本地表情库喵！标签：${saved.tags}`,
+                : (catEventTone ? `已收图到本地表情库喵！标签：${saved.tags}` : `已收录到本地表情库，标签：${saved.tags}`),
             );
           } catch (err) {
             await replyCommandOutput(evt, `收图失败：${err?.message || err}`);
@@ -3139,10 +3481,17 @@ async function handleOneBotEvent(evt) {
     ? (isOwner || cfg.allowPrivateNonOwner)
     : (cfg.allowAllGroups || cfg.allowedGroups.includes(String(evt.group_id || "")));
   if (isAllowedChat && /^\/(?:github|repo|开源)$/i.test(cleanCmdText)) {
-    await replyCommandOutput(evt, "📦 Hepcat Bot 开源项目地址：\nhttps://github.com/Hepcatw/hepcat-bot\n欢迎点个 Star~");
+    if (cfg.dryRun && !isOwner) return;
+    await replyCommandOutput(
+      evt,
+      catEventTone
+        ? "📦 Hepcat Bot 开源项目地址：\nhttps://github.com/Hepcatw/hepcat-bot\n欢迎点个 Star 喵~"
+        : "📦 Hepcat Bot 开源项目地址：\nhttps://github.com/Hepcatw/hepcat-bot\n欢迎关注与 Star。",
+    );
     return;
   }
   if (isAllowedChat && /^\/(?:好感度?|affinity)(?:\s+(.+))?$/i.test(cleanCmdText)) {
+    if (cfg.dryRun && !isOwner) return;
     const arg = cleanCmdText.replace(/^\/(?:好感度?|affinity)\s*/i, "").trim();
     const isGroupScope = evt.message_type === "group" && Boolean(evt.group_id);
     const scopeChatKey = chatKey;
@@ -3155,11 +3504,10 @@ async function handleOneBotEvent(evt) {
     // expose another room's reasons or the panel's unscoped detail.
     const admin = !isGroupScope && isOwner;
     const rooms = new Set();
+    const activeBot = String(cfg.botQQ || selfId || "").trim();
     if (isGroupScope) rooms.add(scopeChatKey);
-    else if (!admin) {
-      const bot = String(cfg.botQQ || selfId);
-      const legacy = Number(Object.keys(cfg.accounts || {}).every(id => id === bot));
-      const rows = db.prepare("SELECT DISTINCT chat_key FROM memory_chat_log WHERE sender_id=? AND chat_key LIKE 'group:%' AND (bot_id=? OR (bot_id='' AND ?))").all(senderId,bot,legacy);
+    else if (!admin && activeBot) {
+      const rows = db.prepare("SELECT DISTINCT chat_key FROM memory_chat_log WHERE sender_id=? AND chat_key LIKE 'group:%' AND bot_id=?").all(senderId, activeBot);
       for (const row of rows) rooms.add(row.chat_key);
     }
     const participants = new Set([senderId]);
@@ -3183,16 +3531,16 @@ async function handleOneBotEvent(evt) {
     };
     // Do not use listUserProfiles() here. Its administrative name fallback
     // uses all accounts and rooms, including archived chats.
-    const fields = "SELECT user_id,nickname,alias,affinity,affinity_events_json FROM user_profiles";
-    const profiles = () => db.prepare(fields+" ORDER BY updated_at DESC").all().map(publicProfile).filter(Boolean);
-    const byId = uid => publicProfile(db.prepare(fields+" WHERE user_id=?").get(uid) || {user_id:uid});
+    const fields = "SELECT user_id,nickname,alias,affinity,affinity_events_json FROM user_profiles WHERE bot_id=?";
+    const profiles = () => activeBot ? db.prepare(fields+" ORDER BY updated_at DESC").all(activeBot).map(publicProfile).filter(Boolean) : [];
+    const byId = uid => activeBot ? publicProfile(db.prepare(fields+" AND user_id=?").get(activeBot, uid) || {user_id:uid}) : null;
     const unavailable = isGroupScope ? "本群没有可查的这位群友的好感记录。" : "没有可查的好感记录。";
     const fmtAffEvents = (events = [], limit = 5) => {
       const scoped = filterScopedEvents(events);
       if (scoped.length === 0) return [];
       return scoped.slice(-limit).reverse().map((ev) => {
         const dt = ev.at
-          ? new Intl.DateTimeFormat("zh-CN", { timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false }).format(new Date(ev.at))
+          ? shortTime(ev.at)
           : "";
         const sign = Number(ev.delta) >= 0 ? `+${ev.delta}` : `${ev.delta}`;
         const srcTag = !isGroupScope && ev.chatKey ? ` [${String(ev.chatKey).replace(/^group:/, "群")}]` : "";
@@ -3206,7 +3554,7 @@ async function handleOneBotEvent(evt) {
       const displayName = prof?.nickname || fallbackName || uid;
       const isBoss = Boolean(cfg.ownerQQ && String(uid) === String(cfg.ownerQQ));
       const lines = [
-        `💗 ${displayName} (${uid}) 的好感度：${aff.score} 分${isBoss ? "（主人保护）" : ""}`,
+        `💗 ${displayName} (${uid}) 的好感度：${aff.score} 分${isBoss ? "（老大专属保护）" : ""}`,
       ];
       const evLines = fmtAffEvents(aff.events, maxEvents);
       if (evLines.length > 0) {
@@ -3227,14 +3575,15 @@ async function handleOneBotEvent(evt) {
       const active = all.filter((p) => {
         const scopedEvs = filterScopedEvents(p.affinityEvents);
         return isGroupScope
-          ? (scopedEvs.length > 0 || Number(p.affinity) !== 60)
+          ? scopedEvs.length > 0
           : (Number(p.affinity) !== 60 || (Array.isArray(p.affinityEvents) && p.affinityEvents.length > 0));
       });
       if (active.length === 0) {
-        await replyCommandOutput(evt, isGroupScope ? "💗 本群还没有产生过好感度变动，大家目前都是初始 60 分~" : "💗 还没有产生过好感度变动，大家目前都是初始 60 分~");
+        await replyCommandOutput(evt, isGroupScope ? "💗 本群暂无好感度变动记录，当前均为初始 60 分。" : "💗 暂无好感度变动记录，当前均为初始 60 分。");
         return;
       }
-      const sorted = [...active].sort((a, b) => (Number(b.affinity) || 60) - (Number(a.affinity) || 60));
+      const scoreOf = (p) => (Number.isFinite(Number(p.affinity)) ? Number(p.affinity) : 60);
+      const sorted = [...active].sort((a, b) => scoreOf(b) - scoreOf(a));
       const top = sorted.slice(0, 10);
       const title = "💗 " + (isGroupScope ? "本群" : admin ? "全服" : "可见") + `好感度排行榜（共 ${active.length} 人有变动记录）`;
       const lines = [title];
@@ -3261,10 +3610,7 @@ async function handleOneBotEvent(evt) {
       ? arg.match(/^(加|增|add|\+|扣|减|sub|-)\s+([+-]?\d+(?:\.\d+)?)(?:\s+(.+))?$/i)
       : null;
     if (deltaMatch || replyDeltaMatch) {
-      if (!isOwner) {
-        await replyCommandOutput(evt, "只有主人才能调整好感度哦。");
-        return;
-      }
+      const actorTag = isOwner ? "老大" : (senderName || senderId);
       let targetUid = "";
       let signedDelta = 0;
       let reason = "";
@@ -3277,25 +3623,25 @@ async function handleOneBotEvent(evt) {
               !isMessageRecalled(replyToId)) targetUid = String(rows[0].sender_id);
         } catch {}
         if (!targetUid) {
-          await replyCommandOutput(evt, "没读到被引用消息的发送者，请直接写 `/好感 扣 @某人 5 [原因]`。");
+          await replyCommandOutput(evt, "未读取到被引用消息的发送者，请使用 `/好感 扣 @某人 5 [原因]`。");
           return;
         }
         const op = String(replyDeltaMatch[1] || "").toLowerCase();
         const mag = Math.abs(Number(replyDeltaMatch[2]));
-        const isSub = op === "扣" || op === "减" || op === "sub" || op === "-";
-        signedDelta = isSub ? -mag : mag;
-        reason = (replyDeltaMatch[3] || (isSub ? "主人手动扣分" : "主人手动加分")).trim();
+        const subOp = op === "扣" || op === "减" || op === "sub" || op === "-";
+        signedDelta = subOp ? -mag : mag;
+        reason = (replyDeltaMatch[3] || (subOp ? `${actorTag}手动扣分` : `${actorTag}手动加分`)).trim();
       } else if (deltaMatch.length >= 5 && /^(?:加|增|add|\+|扣|减|sub|-)$/i.test(String(deltaMatch[1] || ""))) {
         const op = String(deltaMatch[1] || "").toLowerCase();
         targetUid = deltaMatch[2];
         const mag = Math.abs(Number(deltaMatch[3]));
         const isSub = op === "扣" || op === "减" || op === "sub" || op === "-";
         signedDelta = isSub ? -mag : mag;
-        reason = (deltaMatch[4] || (isSub ? "主人手动扣分" : "主人手动加分")).trim();
+        reason = (deltaMatch[4] || (isSub ? `${actorTag}手动扣分` : `${actorTag}手动加分`)).trim();
       } else {
         targetUid = deltaMatch[1];
         signedDelta = Number(deltaMatch[2]);
-        reason = (deltaMatch[3] || (signedDelta < 0 ? "主人手动扣分" : "主人手动加分")).trim();
+        reason = (deltaMatch[3] || (signedDelta < 0 ? `${actorTag}手动扣分` : `${actorTag}手动加分`)).trim();
       }
       if (!Number.isFinite(signedDelta) || signedDelta === 0) {
         await replyCommandOutput(evt, "请输入非零的加减分数值，例如 `/好感 扣 @某人 5 原因`");
@@ -3321,14 +3667,11 @@ async function handleOneBotEvent(evt) {
 
     const setMatch = arg.match(/^(?:设|设置|set)\s+@?(\d{5,15})\s+(-?\d+(?:\.\d+)?)(?:\s+(.+))?$/i);
     if (setMatch) {
-      if (!isOwner) {
-        await replyCommandOutput(evt, "只有主人才能调整好感度哦。");
-        return;
-      }
+      const actorTag = isOwner ? "老大" : (senderName || senderId);
       const targetUid = setMatch[1];
       if (!byId(targetUid)) { await replyCommandOutput(evt,unavailable); return; }
       const targetScore = Number(setMatch[2]);
-      const reason = (setMatch[3] || "主人手动调整").trim();
+      const reason = (setMatch[3] || `${actorTag}手动调整`).trim();
       const res = setAffinity(targetUid, targetScore, reason, { ownerQQ:cfg.ownerQQ, chatKey:scopeChatKey });
       if (!res?.ok) {
         await replyCommandOutput(evt, `设置失败：${res?.reason || "参数无效"}`);
@@ -3354,23 +3697,50 @@ async function handleOneBotEvent(evt) {
       String(p.nickname || "").toLowerCase().includes(kw) || String(p.alias || "").toLowerCase().includes(kw),
     );
     if (!hit) {
-      await replyCommandOutput(evt, isGroupScope ? `本群没找到叫「${arg}」的群友（可以直接 /好感 @对方）` : `没找到叫「${arg}」的群友档案（可以直接 /好感 @对方 或 /好感 QQ号）`);
+      await replyCommandOutput(evt, isGroupScope ? `本群未找到名为「${arg}」的群友（可直接 /好感 @对方）。` : `未找到名为「${arg}」的档案（可直接 /好感 @对方 或 /好感 QQ号）。`);
       return;
     }
     await replyCommandOutput(evt, renderOne(hit.user_id, hit.nickname, 4));
     return;
   }
   if (isAllowedChat && /^\/(?:天气|weather)(?:\s+(.+))?$/i.test(cleanCmdText)) {
+    if (cfg.dryRun && !isOwner) return;
     const cityArg = cleanCmdText.replace(/^\/(?:天气|weather)\s*/i, "").trim() || cfg.morningWeatherCity || "北京";
     try {
       const w = await fetchOpenMeteoWeather(cityArg);
       await replyCommandOutput(evt, w.summary);
     } catch (err) {
-      await replyCommandOutput(evt, `查不到 ${cityArg} 的天气：${err?.message || err}`);
+      await replyCommandOutput(evt, `查询不到 ${cityArg} 的天气：${err?.message || err}`);
     }
     return;
   }
-
+  const modeSwitchMatch = evt.message_type === "private"
+    ? cleanCmdText.match(/^\/(切换|switch|mode|工作|work|干活|聊天|chat|日常)(?:\s+(\S+))?$/i)
+    : null;
+  if (modeSwitchMatch) {
+    const cmdName = (modeSwitchMatch[1] || "").trim().toLowerCase();
+    const arg = (modeSwitchMatch[2] || "").trim().toLowerCase();
+    const cur = getOwnerPrivateMode(senderId);
+    let next;
+    if (cmdName === "工作" || cmdName === "work" || cmdName === "干活" || arg === "工作" || arg === "work" || arg === "干活") {
+      next = "work";
+    } else if (cmdName === "聊天" || cmdName === "chat" || cmdName === "日常" || arg === "聊天" || arg === "chat" || arg === "日常" || arg === "main") {
+      next = "chat";
+    } else if (!arg) {
+      next = cur === "chat" ? "work" : "chat";
+    } else {
+      await replyCommandOutput(evt, "只支持 /工作 和 /聊天，当前模式保持不变。");
+      return;
+    }
+    ownerPrivateMode.set(String(senderId), next);
+    await replyCommandOutput(
+      evt,
+      next === "work"
+        ? "已切换到【工作模式】，只保留当前任务上下文，不读取或自动写入聊天记忆。发 /reset 只重置工作会话，发 /聊天 可切回日常聊天。"
+        : (catEventTone ? "已切换到【聊天模式】，发 /工作 可切回工作会话喵~" : "已切换到【聊天模式】，发送 /工作 可切回工作会话。"),
+    );
+    return;
+  }
 
   if (evt.message_type === "private") {
     if (!isOwner && !cfg.allowPrivateNonOwner) {
@@ -3388,6 +3758,7 @@ async function handleOneBotEvent(evt) {
       senderId,
       {
         logId,
+        receivedAt,
         messageId: evt.message_id ? String(evt.message_id) : "",
         senderId,
         senderName,
@@ -3401,7 +3772,7 @@ async function handleOneBotEvent(evt) {
         isPoke: false,
       },
       cfg,
-      getOwnerPrivateChatKey(senderId, isOwner),
+      logChatKey,
     );
     return;
   }
@@ -3439,7 +3810,7 @@ async function handleOneBotEvent(evt) {
       senderId,
       senderName,
       text,
-      receivedAt: Date.now(),
+      receivedAt,
       mentionedSelf,
       groupAtIds: Array.isArray(evt.message)
         ? evt.message.filter(s=>s?.type==="at").map(s=>String(s.data?.qq || "")) : [],
@@ -3462,9 +3833,9 @@ async function handleOneBotEvent(evt) {
     const delay = Math.max(500, Number(cfg.groupDebounceMs) || 3000);
     const gMaxWaitMs = Math.max(delay, Math.min(20000, Number(cfg.smartDebounceMaxWaitMs) || 20000));
     const gInitialDelay = Math.max(0, Math.min(delay, (gFirstAtMs + gMaxWaitMs) - gNowMs));
-    groupTimers.set(groupId, setTimeout(() => flushGroupBuffer(groupId), gInitialDelay));
+    groupTimers.set(groupId, setTimeout(() => flushGroupBuffer(groupId).catch(() => {}), gInitialDelay));
 
-    if (cfg.smartDebounceEnabled !== false && gInitialDelay > 0) {
+    if (Boolean(cfg.smartDebounceEnabled) && gInitialDelay > 0) {
       const distinctSenders = new Set(list.map((m) => String(m.senderId || "")).filter(Boolean));
       const onlySenderId = distinctSenders.size === 1 ? [...distinctSenders][0] : "";
       const fuState = groupFollowUpState.get(groupId);
@@ -3496,7 +3867,7 @@ async function handleOneBotEvent(evt) {
           if (plan.delayMs > gInitialDelay + 250) {
             if (groupTimers.has(groupId)) clearTimeout(groupTimers.get(groupId));
             const waitMore = Math.max(0, (gNowMs + plan.delayMs) - Date.now());
-            groupTimers.set(groupId, setTimeout(() => flushGroupBuffer(groupId), waitMore));
+            groupTimers.set(groupId, setTimeout(() => flushGroupBuffer(groupId).catch(() => {}), waitMore));
             log(`[SmartDebounce] group:${groupId} extended ${gInitialDelay}ms -> ${plan.delayMs}ms (${plan.reason})`);
           }
         }).catch(() => {});
@@ -3506,10 +3877,8 @@ async function handleOneBotEvent(evt) {
 }
 
 const weeklyMemoryAuditor = createWeeklyMemoryAuditor({
-  isAcpBackend,
-  getAcpClient,
+  getOpenAiClient,
   cleanupOldConversation,
-  reports: gatewayReports,
   log,
 });
 
@@ -3528,19 +3897,18 @@ const scheduledTasks = createScheduledTasks({
   scheduleNextProactive,
   buildProactiveContext,
   dispatchToAntigravity,
-  isAcpBackend,
-  getAcpClient,
+  getOpenAiClient,
   cleanupOldConversation,
   checkWeeklyMemoryAuditTick: weeklyMemoryAuditor.checkWeeklyMemoryAuditTick,
   log,
 });
-warmMemoryIndex(log);
 scheduledTasks.startScheduledTasks();
 
 let activeWs = null;
 let activeWsSignature = "";
 let reconnectTimer = null;
 let wsConnecting = false;
+const wsLiveness = createWsLivenessMonitor({ log });
 let gatewayIpcServer = null;
 let pendingRestartAfterTurn = null;
 let restartInProgress = false;
@@ -3569,8 +3937,10 @@ function requestGatewayRestart(reason = "requested", delayMs = 0, notify = null)
 function triggerDetachedGatewayRestart(reason) {
   log(`Triggering detached gateway restart (reason=${reason}, pid=${process.pid})`);
   try {
-    const startScript = "/opt/hepcat-gpt/start-gpt.sh";
-    const logPath = "/root/logs/hepcat-gpt.log";
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+    const gptScript = path.join(repoRoot, "start-gpt.sh");
+    const startScript = fs.existsSync(gptScript) ? gptScript : path.join(repoRoot, "start-acp.sh");
+    const logPath = fs.existsSync(gptScript) ? "/root/logs/hepcat-gpt.log" : "/root/logs/hepcat.log";
     fs.mkdirSync(path.dirname(logPath), { recursive: true });
     const cmdStr = fs.existsSync(startScript)
       ? `sleep 1; exec "${startScript}" >> "${logPath}" 2>&1`
@@ -3587,7 +3957,12 @@ function triggerDetachedGatewayRestart(reason) {
   try { cleanupGatewayResources(); } catch {}
   process.exit(0);
 }
-const GATEWAY_IPC_SOCK = String(process.env.HEPCAT_IPC_SOCK || "").trim() || path.join(os.tmpdir(), "hepcat-gateway-ipc.sock");
+const resolveGatewayIpcSock = () => (
+  typeof configMod.getGatewayIpcSock === "function"
+    ? configMod.getGatewayIpcSock()
+    : (process.env.HEPCAT_IPC_SOCK || path.join(botTempDir(), "hepcat-gateway-ipc.sock"))
+);
+const GATEWAY_IPC_SOCK = resolveGatewayIpcSock();
 
 function cleanupGatewayResources() {
   const ws = activeWs;
@@ -3595,8 +3970,7 @@ function cleanupGatewayResources() {
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
   closeOneBotSocket(ws);
   try { openAiClient?.close(); } catch {}
-  try { ownerAcpClient?.close(); } catch {}
-  try { chatAcpClient?.close(); } catch {}
+  try { memoryToolBridge?.close?.(); } catch {}
   try { gatewayIpcServer?.close(); } catch {}
   try {
     if (process.platform !== "win32" && fs.existsSync(GATEWAY_IPC_SOCK)) {
@@ -3663,6 +4037,8 @@ async function connectLoop() {
 
     let disconnected = false;
     const isCurrent = () => !disconnected && activeWs === ws;
+    const liveness = typeof wsLiveness !== "undefined" ? wsLiveness : null;
+    let wsGen = 0;
     let connectTimer = setTimeout(() => {
       if (!isCurrent() || ws.readyState === WebSocket.OPEN) return;
       scheduleReconnect("connect timeout");
@@ -3672,6 +4048,7 @@ async function connectLoop() {
     const scheduleReconnect = (reason) => {
       if (disconnected) return;
       disconnected = true;
+      liveness?.onClose(wsGen);
       if (connectTimer) {
         clearTimeout(connectTimer);
         connectTimer = null;
@@ -3684,22 +4061,38 @@ async function connectLoop() {
       reconnectDelayMs = Math.min(30000, reconnectDelayMs * 2);
     };
 
+    if (liveness) {
+      wsGen = liveness.attach(ws, {
+        onDead: (_gen, reason) => {
+          if (!isCurrent()) return;
+          scheduleReconnect(reason);
+          queueMicrotask(() => closeOneBotSocket(ws));
+        },
+      });
+    }
+
     ws.addEventListener("open", () => {
       if (!isCurrent()) return closeOneBotSocket(ws);
       if (connectTimer) {
         clearTimeout(connectTimer);
         connectTimer = null;
       }
+      liveness?.onOpen(wsGen);
       reconnectDelayMs = 2000;
       log("OneBot WebSocket connected.");
       if (!ownerStartupNotified && !ownerStartupNotifyInFlight) {
         ownerStartupNotifyInFlight = true;
         const startCfg = loadConfig();
         if (startCfg.ownerQQ && !startCfg.dryRun) {
+          const catStartTone = typeof getPersona === "function" && typeof isCatgirlPersona === "function"
+            ? isCatgirlPersona(getPersona(startCfg.activePersona || "default"))
+            : false;
           sendFormattedQQMessage({
             targetType: "private",
             targetId: String(startCfg.ownerQQ),
-            text: `Hepcat GPT 网关已重启就绪（${GATEWAY_STARTED_TIME_STR}）`,
+            text: catStartTone
+              ? `网关已重启就绪（${GATEWAY_STARTED_TIME_STR}）喵~`
+              : `网关已重启就绪（${GATEWAY_STARTED_TIME_STR}）。`,
             isOwner: true,
           }).then((res) => {
             if (res?.ok) ownerStartupNotified = true;
@@ -3716,6 +4109,8 @@ async function connectLoop() {
       if (!isCurrent()) return;
       try {
         const evt = JSON.parse(String(msg.data || ""));
+        const frameRes = liveness?.onFrame(wsGen, evt);
+        if (frameRes?.consumed) return;
         await handleOneBotEvent(evt);
       } catch {
         // Ignore malformed frames
@@ -3737,14 +4132,17 @@ async function connectLoop() {
 // Hot-reload OneBot WS connection when user updates SnowLuma dir or manual OneBot URL/Token in panel
 setInterval(() => {
   try {
-    reapRevokedSessions(loadConfig());
+    // Android suspend may delay monotonic timers. Recheck wall time on resume
+    // and apply live chatIdleRotateMin reductions to already-armed alarms.
+    const pollCfg = loadConfig();
+    reapRevokedSessions(pollCfg);
     idleRotation.checkOverdue();
     if (!wsConnecting && (!activeWs || activeWs.readyState === WebSocket.CLOSED) && !reconnectTimer) {
       log("OneBot WS watchdog: socket closed with no pending reconnect, reconnecting now...");
       connectLoop().catch((err) => log(`OneBot WS watchdog reconnect failed: ${err?.message || String(err)}`));
       return;
     }
-    const conn = resolveOneBotConnection(loadConfig());
+    const conn = resolveOneBotConnection(pollCfg);
     const nextSig = buildWsTargetUrl(conn).toString();
     if (!wsConnecting && nextSig && activeWsSignature && nextSig !== activeWsSignature) {
       log(`OneBot WS config changed, reconnecting to ${conn.wsUrl}...`);
@@ -3754,25 +4152,47 @@ setInterval(() => {
       activeWs = null;
       closeOneBotSocket(previous);
       connectLoop().catch((err) => log(`OneBot reconnect failed: ${err?.message || String(err)}`));
+      return;
+    }
+    if (!wsConnecting && activeWs && activeWs.readyState === WebSocket.OPEN) {
+      wsLiveness.tick();
     }
   } catch {}
-}, 5000);
+}, 15000);
 
 function startGatewayControlIpc() {
   if (process.platform === "win32") return;
-  const sockPath = GATEWAY_IPC_SOCK;
+  const sockPath = resolveGatewayIpcSock();
   try {
     if (fs.existsSync(sockPath)) fs.unlinkSync(sockPath);
   } catch {}
+  const IPC_MAX_BODY_BYTES = 256 * 1024;
   const server = http.createServer(async (req, res) => {
     const urlPath = String(req.url || "").split("?")[0];
-    const readBody = () => new Promise((resolve) => {
-      let raw = "";
-      req.on("data", (c) => { raw += c; });
+    const readBody = () => new Promise((resolve, reject) => {
+      let bytes = 0;
+      const chunks = [];
+      let tooLarge = false;
+      req.on("data", (c) => {
+        if (tooLarge) return;
+        const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
+        bytes += buf.length;
+        if (bytes > IPC_MAX_BODY_BYTES) {
+          tooLarge = true;
+          reject(Object.assign(new Error("Payload too large"), { statusCode: 413 }));
+          req.destroy();
+          return;
+        }
+        chunks.push(buf);
+      });
       req.on("end", () => {
+        if (tooLarge) return;
+        const raw = Buffer.concat(chunks).toString("utf8");
         try { resolve(raw ? JSON.parse(raw) : {}); } catch { resolve({}); }
       });
-      req.on("error", () => resolve({}));
+      req.on("error", () => {
+        if (!tooLarge) resolve({});
+      });
     });
     const sendJson = (code, obj) => {
       res.writeHead(code, { "Content-Type": "application/json; charset=utf-8" });
@@ -3785,6 +4205,13 @@ function startGatewayControlIpc() {
           maintenance: Boolean(pendingRestartAfterTurn || restartInProgress),
         });
       }
+      if(req.method==="POST" && urlPath==="/sync-relations") {
+        const body=await readBody();
+        return sendJson(200,await scheduledTasks.runRelationSync(loadConfig(),{
+          chatKey:typeof body.chatKey==="string"?body.chatKey:undefined,
+          userId:String(body.userId||"").trim(),force:body.force===true
+        }));
+      }
       if (req.method === "POST" && urlPath === "/distill") {
         const body = await readBody();
         const out = await scheduledTasks.runDistillNow(loadConfig(), {
@@ -3793,15 +4220,10 @@ function startGatewayControlIpc() {
         });
         return sendJson(200, out);
       }
-      if (req.method === "POST" && urlPath === "/mimic-card-evolve") {
+      if (req.method === "POST" && ["/mimic-evolve", "/mimic-card-evolve"].includes(urlPath)) {
         const body = await readBody();
-        const out = await scheduledTasks.runMimicCardEvolveNow(loadConfig(), { force: body.force !== false });
-        return sendJson(200, out);
-      }
-      if (req.method === "POST" && urlPath === "/mimic-evolve") {
-        const body = await readBody();
-        const out = await scheduledTasks.runMimicEvolveNow(loadConfig(), { force: body.force !== false });
-        return sendJson(200, out);
+        const run = urlPath === "/mimic-card-evolve" ? scheduledTasks.runMimicCardEvolveNow : scheduledTasks.runMimicEvolveNow;
+        return sendJson(200, await run(loadConfig(), { force: body.force !== false }));
       }
       if (req.method === "POST" && urlPath === "/maintain") {
         const body = await readBody();
@@ -3822,6 +4244,7 @@ function startGatewayControlIpc() {
         if (restartInProgress || pendingRestartAfterTurn) return sendJson(200, { ok: true, mode: "already_requested" });
         let targetKey = String(body.chatKey || "").trim();
         const reason = String(body.reason || "agent_requested").trim().slice(0, 60);
+        // When chatKey is omitted, auto-lock onto active owner :work / private session so other group replies cannot preempt it!
         if (!targetKey && activeChatRuns.size > 0) {
           const curCfg = loadConfig();
           const ownerQQ = String(curCfg?.ownerQQ || "").trim();
@@ -3848,6 +4271,7 @@ function startGatewayControlIpc() {
             const {notice} = pendingRestartAfterTurn;
             const r = pendingRestartAfterTurn.reason || reason;
             pendingRestartAfterTurn = null;
+            log(`Deferred restart fallback timeout reached; restarting now (reason=${r})`);
             requestGatewayRestart(`${r}:fallback`, 0, notice ? () => notice : null);
           }
         }, 180_000);
@@ -3859,7 +4283,8 @@ function startGatewayControlIpc() {
       }
       sendJson(404, { ok: false, reason: "not_found" });
     } catch (err) {
-      sendJson(500, { ok: false, reason: err?.message || String(err) });
+      const code = err?.statusCode === 413 ? 413 : 500;
+      if (!res.writableEnded) sendJson(code, { ok: false, reason: err?.message || String(err) });
     }
   });
   gatewayIpcServer = server;
@@ -3885,6 +4310,5 @@ process.on("SIGINT", () => {
   process.exit(0);
 });
 
-ensureSharedMlDaemon().catch(() => {});
 startGatewayControlIpc();
 connectLoop();

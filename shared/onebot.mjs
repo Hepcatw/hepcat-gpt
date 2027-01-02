@@ -19,6 +19,7 @@ export async function callOneBotApi(conn, action, params = {}, timeoutMs = 8000)
       signal: controller.signal,
     });
     if (!res.ok) {
+      await res.body?.cancel?.().catch(() => {});
       throw new Error(`OneBot HTTP ${res.status} ${res.statusText}`);
     }
     const data = await res.json();
@@ -207,30 +208,6 @@ export function buildImageSegment(fileOrUrl, { sticker = true } = {}) {
   return [{ type: "image", data }];
 }
 
-export function buildRecordSegment(fileOrUri) {
-  return [{ type: "record", data: { file: String(fileOrUri || "") } }];
-}
-
-export function extractStickersFromEvent(evt) {
-  const out = [];
-  const segs = Array.isArray(evt?.message) ? evt.message : [];
-  for (const seg of segs) {
-    if (!seg || typeof seg !== "object") continue;
-    if (seg.type === "image" && (seg.data?.sub_type === 1 || seg.data?.subType === 1 || seg.data?.emoji_id)) {
-      const url = seg.data?.url || seg.data?.file;
-      if (url && /^https?:\/\//i.test(String(url))) {
-        out.push({ url: String(url), note: String(seg.data?.summary || "") });
-      }
-    } else if (seg.type === "mface") {
-      const url = seg.data?.url;
-      if (url && /^https?:\/\//i.test(String(url))) {
-        out.push({ url: String(url), note: String(seg.data?.summary || "") });
-      }
-    }
-  }
-  return out;
-}
-
 // Split the CQ arguments first. Decode once, keeping literal "&amp;#91;"
 // distinct from a bracket and preserving the original segmented IDs.
 function cqMediaFile(value) {
@@ -280,26 +257,58 @@ export async function getImageInfo(conn, file) {
   return callOneBotApi(conn, "get_image", { file: String(file || "") });
 }
 
-export async function getRecordInfo(conn, file, outFormat = "mp3", timeoutMs = 10000) {
-  if (!oneBotMediaId(file)) return null;
-  return callOneBotApi(conn, "get_record", {
-    file: String(file || ""),
-    out_format: String(outFormat || "mp3"),
-  }, timeoutMs);
+const GENERIC_MEDIA_SUMMARIES = new Set(["图片", "动画表情", "表情", "商城表情", "收藏表情", "市场表情"]);
+const MEDIA_SEGMENT_TYPES = new Set(["image", "mface", "face", "record", "video", "forward", "file"]);
+
+function normalizeMediaSummary(raw) {
+  let text = String(raw || "").trim();
+  if (text.startsWith("[") && text.endsWith("]")) {
+    text = text.slice(1, -1).trim();
+  }
+  if (!text || GENERIC_MEDIA_SUMMARIES.has(text)) return "";
+  return text;
+}
+
+function stripCqCodesForPlainText(raw) {
+  const s = String(raw || "");
+  if (!s) return "";
+  const out = [];
+  let cursor = 0;
+  while (cursor < s.length) {
+    const start = s.indexOf("[CQ:", cursor);
+    if (start === -1) {
+      out.push(s.slice(cursor));
+      break;
+    }
+    if (start > cursor) out.push(s.slice(cursor, start));
+    const end = s.indexOf("]", start + 4);
+    if (end === -1) {
+      out.push(s.slice(start));
+      break;
+    }
+    cursor = end + 1;
+  }
+  return out.join("").trim();
 }
 
 export function extractEventTextAndMentions(evt, selfId) {
   const rawSegments = Array.isArray(evt?.message) ? evt.message : null;
   let text = "";
+  let plainText = "";
+  let hasMedia = false;
   let mentionedSelf = false;
   let replyToId = null;
 
   if (rawSegments) {
     const parts = [];
+    const plainParts = [];
     for (const seg of rawSegments) {
       if (!seg || typeof seg !== "object") continue;
+      if (MEDIA_SEGMENT_TYPES.has(seg.type)) hasMedia = true;
       if (seg.type === "text") {
-        parts.push(String(seg.data?.text || ""));
+        const piece = String(seg.data?.text || "");
+        parts.push(piece);
+        plainParts.push(piece);
       } else if (seg.type === "at") {
         const qq = String(seg.data?.qq || "");
         if (selfId && qq === String(selfId)) {
@@ -313,15 +322,13 @@ export function extractEventTextAndMentions(evt, selfId) {
       } else if (seg.type === "reply") {
         replyToId = seg.data?.id ? String(seg.data.id) : null;
       } else if (seg.type === "image") {
-        const sum = String(seg.data?.summary || "").trim();
-        const isGeneric = !sum || /^\[?(?:图片|动画表情|表情|商城表情)\]?$/.test(sum);
-        parts.push(!isGeneric ? `[图片:${sum}]` : "[图片]");
+        const sum = normalizeMediaSummary(seg.data?.summary);
+        parts.push(sum ? `[图片:${sum}]` : "[图片]");
       } else if (seg.type === "face") {
         parts.push("[表情]");
       } else if (seg.type === "mface") {
-        const sum = String(seg.data?.summary || "").trim();
-        const isGeneric = !sum || /^\[?(?:图片|动画表情|表情|商城表情)\]?$/.test(sum);
-        parts.push(!isGeneric ? `[商城表情:${sum}]` : "[商城表情]");
+        const sum = normalizeMediaSummary(seg.data?.summary);
+        parts.push(sum ? `[商城表情:${sum}]` : "[商城表情]");
       } else if (seg.type === "record") {
         parts.push("[语音]");
       } else if (seg.type === "video") {
@@ -333,20 +340,35 @@ export function extractEventTextAndMentions(evt, selfId) {
       }
     }
     text = parts.join("").trim();
+    plainText = plainParts.join("").trim();
   } else {
-    text = String(evt?.raw_message || "").trim();
-    if (selfId && text.includes(`[CQ:at,qq=${selfId}]`)) {
-      mentionedSelf = true;
-    }
-    text = text.replace(/\[CQ:[^\]]+\]/g, (m) => {
-      if (m.startsWith("[CQ:at,qq=")) {
-        const q = m.slice(10, -1).split(",")[0];
-        return `@${q}`;
+    const raw = String(evt?.raw_message || (typeof evt?.message === "string" ? evt.message : "") || "");
+    plainText = stripCqCodesForPlainText(raw);
+    if (selfId) {
+      const escapedSelf = String(selfId).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      if (new RegExp(`\\[CQ:at,(?:[^\\]]*,)?qq=${escapedSelf}(?:,|\\])`, "i").test(raw)) {
+        mentionedSelf = true;
       }
-      if (m.startsWith("[CQ:image")) return "[图片]";
-      if (m.startsWith("[CQ:video")) return "[视频]";
-      if (m.startsWith("[CQ:record")) return "[语音]";
-      if (m.startsWith("[CQ:face")) return "[表情]";
+    }
+    const cqReplyMatch = raw.match(/\[CQ:reply,([^\]]+)\]/i);
+    if (cqReplyMatch) {
+      const idMatch = cqReplyMatch[1].match(/(?:^|,)id=([^,\]]+)/i);
+      if (idMatch && idMatch[1]) replyToId = idMatch[1].trim();
+    }
+    text = raw.trim().replace(/\[CQ:[^\]]+\]/g, (m) => {
+      if (/^\[CQ:at,/i.test(m)) {
+        const qqMatch = m.slice(1, -1).match(/(?:^|,)qq=([^,\]]+)/i);
+        const q = qqMatch ? qqMatch[1].trim() : "";
+        if (q === "all") return "@全体成员";
+        return q ? `@${q}` : "";
+      }
+      if (/^\[CQ:image/i.test(m)) { hasMedia = true; return "[图片]"; }
+      if (/^\[CQ:mface/i.test(m)) { hasMedia = true; return "[商城表情]"; }
+      if (/^\[CQ:video/i.test(m)) { hasMedia = true; return "[视频]"; }
+      if (/^\[CQ:record/i.test(m)) { hasMedia = true; return "[语音]"; }
+      if (/^\[CQ:face/i.test(m)) { hasMedia = true; return "[表情]"; }
+      if (/^\[CQ:forward/i.test(m)) { hasMedia = true; return "[合并转发]"; }
+      if (/^\[CQ:file/i.test(m)) { hasMedia = true; return "[文件]"; }
       return "";
     }).trim();
   }
@@ -396,10 +418,6 @@ export function extractEventTextAndMentions(evt, selfId) {
         const url = String(d.url || "").trim();
         const file = String(d.file || "").trim();
         const summary = String(d.summary || "").trim();
-        const isSticker = seg.type === "mface" || d.sub_type === 1 || d.subType === 1 || Boolean(d.emoji_id);
-        const hasUsefulSummary = Boolean(summary) && !/^\[?(?:图片|动画表情|表情|商城表情)\]?$/.test(summary);
-        // Skip downloading ordinary stickers that already carry a descriptive summary (saves a full 2-turn vision roundtrip)
-        if (isSticker && hasUsefulSummary) continue;
         if (url || file) {
           images.push({ url, file, summary });
         }
@@ -407,8 +425,28 @@ export function extractEventTextAndMentions(evt, selfId) {
     }
   } else {
     const raw = typeof evt?.message === "string" ? evt.message : String(evt?.raw_message || "");
-    const cqVidRe = /\[CQ:video,([^\]]+)\]/gi;
+    const cqImgRe = /\[CQ:(image|mface),([^\]]+)\]/gi;
     let m;
+    while ((m = cqImgRe.exec(raw)) !== null) {
+      const body = m[2] || "";
+      const urlMatch = body.match(/(?:^|,)url=([^,\]]+)/i);
+      const fileMatch = body.match(/(?:^|,)file=([^,\]]+)/i);
+      const sumMatch = body.match(/(?:^|,)summary=([^,\]]+)/i);
+      const url = urlMatch ? urlMatch[1].replace(/&amp;/g, "&").trim() : "";
+      const file = fileMatch ? cqMediaFile(fileMatch[1]) : "";
+      const summary = sumMatch ? cqMediaFile(sumMatch[1]) : "";
+      if (url || file) {
+        images.push({ url, file, summary });
+      }
+    }
+    const cqFwdRe = /\[CQ:forward,([^\]]+)\]/gi;
+    while ((m = cqFwdRe.exec(raw)) !== null) {
+      const body = m[1] || "";
+      const idMatch = body.match(/(?:^|,)(?:id|resid|res_id)=([^,\]]+)/i);
+      const fid = idMatch ? cqMediaFile(idMatch[1]) : "";
+      if (fid) forwardIds.push(fid);
+    }
+    const cqVidRe = /\[CQ:video,([^\]]+)\]/gi;
     while ((m = cqVidRe.exec(raw)) !== null) {
       const body = m[1] || "";
       const urlMatch = body.match(/(?:^|,)url=([^,\]]+)/i);
@@ -432,5 +470,9 @@ export function extractEventTextAndMentions(evt, selfId) {
     }
   }
 
-  return { text, mentionedSelf, replyToId, images, videos, audios, forwardIds };
+  if (images.length > 0 || videos.length > 0 || audios.length > 0 || forwardIds.length > 0) {
+    hasMedia = true;
+  }
+
+  return { text, plainText, hasMedia, mentionedSelf, replyToId, images, videos, audios, forwardIds };
 }

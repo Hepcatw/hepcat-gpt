@@ -1,11 +1,9 @@
 import fs from "node:fs";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import os from "node:os";
 import path from "node:path";
-
-export const DEFAULT_CHIME_KEYWORDS = "小哈, 哈哥, 哈锅, 哈士奇, 赛博哈, 尼古哈哈, 诛仙, 诛仙世界, 合欢, 法剑, 007, 灵汐, 泓镜, 一键宏, 人剑, 轮椅, 站撸, 自走, 打本, 开荒, 团本, 破案, 青蒜, 清算, 排骨, 搬砖, 吃龙肉, 国际服, 流放之路, POE, 火炬, 暗黑, DNF, 影之刃, 下棋, 万象棋, 王者, 云顶, 酒馆, 战棋, 搜哈, 梭哈, 竞猜, 抽卡, 氪金, 月卡, 战令, 挖宝, 手柄, FPS, LPL, OMG, 59E, Uzi, 污渍, 洗澡狗, 滔博, TES, BLG, 阿宾, TheShy, 马头, 德云色, T1, HLE, GEN, G2, 全华班, 抗韩, 罕见, 比赛, 世界赛, 巧乐兹, 露露, 杏仁露, 六个核桃, 可乐, 百事, 芬达, 尖叫, 果粒橙, 华莱士, 窜稀, 板面, 焖饭, 铁锅炖, 臭鳜鱼, 蚂蚱, 蚕蛹, 白斩鸡, 牛奶, 螃蟹, 梭子蟹, 生蚝, 牛排, 生食, 晚饭, 吃啥, 夜宵, 通宵, 熬夜, 困死, 好困, 腰疼, 感冒, 嗓子疼, 体检, 秦皇岛, 北戴河, 山海关, 河北, 满族, 营业部, 炒股, A股, 基金, 收盘, 跌停, 涨停, V50, 借钱, 二次元, 二刺猿, 蕾姆, 雷神, 霹雳, 布袋戏, 男娘, 伪娘, 揽佬, 中国人能飞";
 
 export const DEFAULT_CONFIG = {
   paused: false,
@@ -47,10 +45,12 @@ export const DEFAULT_CONFIG = {
   groupChimeOverrides: {},
   groupFollowUpReplies: 0,
   ignoredBotIds: [],
-  chimeKeywords: DEFAULT_CHIME_KEYWORDS,
+  memoryOtherBotIds: [],
   workingMemoryTurns: 10,
   workingMemoryBatchEnabled: true,
-  episodicMemoryEnabled: true,
+  episodicMemoryEnabled: false,
+  memoryLayer2Enabled: true,
+  memoryAuditMode: "cloud",
   firstTurnRecentContextLines: 20,
   maxRecentContextLines: 5,
   maxGroupBatchItems: 6,
@@ -79,26 +79,18 @@ export const DEFAULT_CONFIG = {
   onebotHttpToken: "",
   onebotWsUrl: "",
   onebotWsToken: "",
+  chatIdleRotateMin: 30,
   memoryDistillEnabled: true,
   memoryDistillMinMessages: 200,
   memoryDistillIntervalMin: 120,
   memoryDistillPresentOnly: false,
   memoryDistillDailyBatches: 30,
-  memoryGroupImpressionEnabled: true,
-  memoryShortTermEnabled: true,
+  memoryGroupImpressionEnabled: false,
+  memoryShortTermEnabled: false,
   memoryShortTermHours: 2,
   memoryShortTermChars: 150,
   memoryGroupPublicEnabled: true,
   memoryTierGrowEnabled: true,
-  assocEnabled: true,
-  assocExtraSlots: 2,
-  assocHops: 2,
-  assocMinSim: 0.45,
-  assocPerNode: 4,
-  assocHopDecay: 0.65,
-  crossSessionEnabled: true,
-  crossSessionMaxChars: 400,
-  crossSessionMaxHours: 24,
   memoryCompressEnabled: false,
   memoryCompressAfterDays: 14,
   affinityEnabled: true,
@@ -106,36 +98,51 @@ export const DEFAULT_CONFIG = {
   groupWelcomeEnabled: true,
   welcomeCooldownSec: 5,
   morningWeatherCity: "北京",
-  autoThinkingRouter: true,
-  catWorkspaceMountDismissed: false,
+  chatLogRetentionDays: 0,
 };
 
 // The Android shell exports /data/local/tmp even inside Debian. A panel,
 // gateway and their subprocesses must all see the same local service.
 export function botTempDir() {
   const root = os.tmpdir();
-  const data = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || process.env.HEPCAT_DATA_DIR || "";
-  return process.platform === "linux" && /^\/root\/\.hepcat-(?:bot|gpt)\/data\/?$/.test(data)
-    && root === "/data/local/tmp" ? "/tmp" : root;
+  if (process.platform === "linux" && root === "/data/local/tmp"
+      && (!fs.existsSync("/data/local/tmp") || !dataDirPath().startsWith("/data/"))) {
+    return "/tmp";
+  }
+  return root;
+}
+
+export function getGatewayIpcSock() {
+  if (process.env.HEPCAT_IPC_SOCK) return process.env.HEPCAT_IPC_SOCK;
+  const hash = createHash("sha256").update(path.resolve(dataDirPath())).digest("hex").slice(0, 12);
+  if (process.platform === "win32") {
+    return `\\\\.\\pipe\\hepcat-gateway-ipc-${hash}`;
+  }
+  return path.join(botTempDir(), `hepcat-gateway-ipc-${hash}.sock`);
+}
+
+// Resolve on every call because the host can switch accounts. Pure readers don't
+// need to create an existing directory before each file metadata check.
+export function dataDirPath() {
+  const fromEnv = (process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || process.env.HEPCAT_DATA_DIR || "").trim();
+  return fromEnv || path.join(os.homedir(), ".gemini", "antigravity", "sidecar_data", "hepcat-bot", "gateway", "data");
 }
 
 export function getDataDir() {
-  const fromEnv = (process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || process.env.HEPCAT_DATA_DIR || "").trim();
-  if (fromEnv) {
-    fs.mkdirSync(fromEnv, { recursive: true });
-    return fromEnv;
-  }
-  const fallback = path.join(
-    os.homedir(),
-    ".gemini",
-    "antigravity",
-    "sidecar_data",
-    "hepcat-bot",
-    "gateway",
-    "data",
-  );
-  fs.mkdirSync(fallback, { recursive: true });
-  return fallback;
+  const dir = dataDirPath();
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+export const CHAT_IDLE_MIN_DEFAULT = 30;
+export const CHAT_IDLE_MIN_LOW = 1;
+export const CHAT_IDLE_MIN_HIGH = 1440;
+
+export function normalizeChatIdleRotateMin(raw) {
+  if (raw === undefined || raw === null || raw === "") return CHAT_IDLE_MIN_DEFAULT;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return CHAT_IDLE_MIN_DEFAULT;
+  return Math.max(CHAT_IDLE_MIN_LOW, Math.min(CHAT_IDLE_MIN_HIGH, Math.round(n)));
 }
 
 export function normalizeGroupChimeOverrides(raw) {
@@ -145,18 +152,15 @@ export function normalizeGroupChimeOverrides(raw) {
     const gid = String(k || "").trim();
     if (!/^\d{5,15}$/.test(gid) || !v || typeof v !== "object" || Array.isArray(v)) continue;
     const entry = {};
-    if (v.maxPerHour !== undefined && v.maxPerHour !== null && v.maxPerHour !== "") {
-      const n = Number(v.maxPerHour);
-      if (Number.isFinite(n)) entry.maxPerHour = Math.max(0, Math.min(60, Math.round(n)));
+    function number(key, min, max, scale = 1) {
+      const value = v[key];
+      if (value == null || value === "") return;
+      const n = Number(value);
+      if (Number.isFinite(n)) entry[key] = Math.max(min, Math.min(max, Math.round(n * scale) / scale));
     }
-    if (v.cooldownMin !== undefined && v.cooldownMin !== null && v.cooldownMin !== "") {
-      const n = Number(v.cooldownMin);
-      if (Number.isFinite(n)) entry.cooldownMin = Math.max(0, Math.min(120, Math.round(n)));
-    }
-    if (v.probability !== undefined && v.probability !== null && v.probability !== "") {
-      const n = Number(v.probability);
-      if (Number.isFinite(n)) entry.probability = Math.max(0, Math.min(100, Math.round(n)));
-    }
+    number("maxPerHour", 0, 60);
+    number("cooldownMin", 0, 120);
+    number("probability", 0, 100);
     if (typeof v.requireInterestOrOwner === "boolean") {
       entry.requireInterestOrOwner = v.requireInterestOrOwner;
     }
@@ -164,26 +168,11 @@ export function normalizeGroupChimeOverrides(raw) {
       const kw = v.chimeKeywordsOverride.trim().slice(0, 2000);
       if (kw) entry.chimeKeywordsOverride = kw;
     }
-    if (v.coldSessionIdleMin !== undefined && v.coldSessionIdleMin !== null && v.coldSessionIdleMin !== "") {
-      const n = Number(v.coldSessionIdleMin);
-      if (Number.isFinite(n)) entry.coldSessionIdleMin = Math.max(5, Math.min(120, Math.round(n)));
-    }
-    if (v.followUpMaxReplies !== undefined && v.followUpMaxReplies !== null && v.followUpMaxReplies !== "") {
-      const n = Number(v.followUpMaxReplies);
-      if (Number.isFinite(n)) entry.followUpMaxReplies = Math.max(0, Math.min(10, Math.round(n)));
-    }
-    if (v.followUpWindowMs !== undefined && v.followUpWindowMs !== null && v.followUpWindowMs !== "") {
-      const n = Number(v.followUpWindowMs);
-      if (Number.isFinite(n)) entry.followUpWindowMs = Math.max(15_000, Math.min(600_000, Math.round(n)));
-    }
-    if (v.followUpSameSpeakerFastMs !== undefined && v.followUpSameSpeakerFastMs !== null && v.followUpSameSpeakerFastMs !== "") {
-      const n = Number(v.followUpSameSpeakerFastMs);
-      if (Number.isFinite(n)) entry.followUpSameSpeakerFastMs = Math.max(0, Math.min(120_000, Math.round(n)));
-    }
-    if (v.followUpSemanticMinSim !== undefined && v.followUpSemanticMinSim !== null && v.followUpSemanticMinSim !== "") {
-      const n = Number(v.followUpSemanticMinSim);
-      if (Number.isFinite(n)) entry.followUpSemanticMinSim = Math.max(0.2, Math.min(0.95, Math.round(n * 100) / 100));
-    }
+    number("coldSessionIdleMin", 5, 120);
+    number("followUpMaxReplies", 0, 10);
+    number("followUpWindowMs", 15_000, 600_000);
+    number("followUpSameSpeakerFastMs", 0, 120_000);
+    number("followUpSemanticMinSim", 0.2, 0.95, 100);
     if (typeof v.followUpSameSpeakerOnly === "boolean") {
       entry.followUpSameSpeakerOnly = v.followUpSameSpeakerOnly;
     }
@@ -192,13 +181,10 @@ export function normalizeGroupChimeOverrides(raw) {
   return out;
 }
 
-const NEW_ACCOUNT_KEYS = [
-  "mimicUserQQ", "mimicStyleEnabled", "mimicYieldSeconds",
-  "workingMemoryTurns", "episodicMemoryEnabled",
-];
-
 export const ACCOUNT_SCOPED_KEYS = [
-  ...NEW_ACCOUNT_KEYS,
+  "mimicUserQQ", "mimicStyleEnabled", "mimicYieldSeconds",
+  "workingMemoryTurns",
+  "episodicMemoryEnabled",
   "allowedGroups",
   "memoryLeftGroups",
   "allowAllGroups",
@@ -213,31 +199,49 @@ export const ACCOUNT_SCOPED_KEYS = [
   "groupDebounceMs",
 ];
 
-function pickAccountScoped(obj = {}) {
+const NEW_ACCOUNT_KEYS = new Set([
+  "mimicUserQQ", "mimicStyleEnabled", "mimicYieldSeconds",
+  "workingMemoryTurns", "episodicMemoryEnabled",
+]);
+
+const RETIRED_CONFIG_KEYS = [
+  "memoryCrystallizeMinHitDays",
+  "chimeKeywords",
+  "autoThinkingRouter",
+  "crossSessionEnabled",
+  "crossSessionMemoryEnabled",
+  "crossSessionMaxChars",
+  "crossSessionMaxHours",
+  "crossSessionHours",
+  "assocEnabled",
+  "assocHops",
+  "assocMinSim",
+  "assocPerNode",
+  "assocExtraSlots",
+  "assocHopDecay",
+  "assocAutoRebuild",
+  "memoryEmbeddingSyncEnabled",
+  "weeklyAuditCandidateMode",
+  "weeklyAuditVectorlessShadow",
+  "catWorkspaceMountDismissed",
+  "memoryOnDemandTools",
+];
+
+function pickAccountScoped(obj = {}, fallback = DEFAULT_CONFIG) {
   const out = {};
   for (const k of ACCOUNT_SCOPED_KEYS) {
+    const hasOwn = obj && Object.prototype.hasOwnProperty.call(obj, k);
+    const hasFallback = fallback && Object.prototype.hasOwnProperty.call(fallback, k);
+    const raw = hasOwn ? obj[k] : (hasFallback ? fallback[k] : DEFAULT_CONFIG[k]);
     if (k === "allowedGroups" || k === "memoryLeftGroups") {
-      out[k] = Array.isArray(obj?.[k]) ? obj[k].map((g) => String(g).trim()).filter(Boolean) : [];
+      out[k] = Array.isArray(raw) ? raw.map((g) => String(g).trim()).filter(Boolean) : [];
     } else if (k === "groupChimeOverrides") {
-      out[k] = normalizeGroupChimeOverrides(obj?.[k]);
-    } else if (obj && Object.prototype.hasOwnProperty.call(obj, k)) {
-      out[k] = obj[k];
+      out[k] = normalizeGroupChimeOverrides(raw);
     } else {
-      out[k] = DEFAULT_CONFIG[k];
+      out[k] = raw;
     }
   }
   return out;
-}
-
-export function getAccountDataDir(cfg = loadConfig()) {
-  const base = getDataDir();
-  const qq = String(cfg?.botQQ || "").trim();
-  if (qq && /^\d{5,15}$/.test(qq)) {
-    const dir = path.join(base, "accounts", qq);
-    fs.mkdirSync(dir, { recursive: true });
-    return dir;
-  }
-  return base;
 }
 
 export function getConfigPath() {
@@ -262,10 +266,19 @@ export function withSettingsLock(callback) {
 
 function stamp(s) {
   if (!s.isFile() || s.nlink !== 1n) throw Error("Invalid settings file");
-  return [s.dev,s.ino,s.size,s.mtimeNs,s.ctimeNs].join("/");
+  return [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join("/");
 }
 
-const record = v => v !== null && typeof v === "object" && !Array.isArray(v);
+const record = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+
+function sleepSync(ms) {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {}
+  }
+}
 
 // Cache the identity of the descriptor we actually read. A concurrent
 // atomic rename must never pair old content with the new path's metadata.
@@ -273,7 +286,11 @@ export function readSettings(file, cache, { fresh = false, validate = record } =
   try {
     const st = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
     if (!st) {
-      if (cache.file === file && cache.value) throw Error("Settings disappeared");
+      if (cache.file === file) {
+        cache.file = null;
+        cache.stamp = null;
+        cache.value = null;
+      }
       return null;
     }
     const current = stamp(st);
@@ -283,14 +300,23 @@ export function readSettings(file, cache, { fresh = false, validate = record } =
       const id = stamp(fs.fstatSync(fd, { bigint: true }));
       const raw = fs.readFileSync(fd, "utf8").replace(/^\uFEFF/, "");
       const value = JSON.parse(raw);
-      if (!record(value) || !validate(value) || stamp(fs.fstatSync(fd, { bigint: true })) !== id)
+      if (!record(value) || !validate(value) || stamp(fs.fstatSync(fd, { bigint: true })) !== id) {
         throw Error("Invalid settings");
+      }
       Object.assign(cache, { file, stamp: id, value });
       return value;
     } finally {
       fs.closeSync(fd);
     }
-  } catch {
+  } catch (err) {
+    if (err?.code === "ENOENT") {
+      if (cache.file === file) {
+        cache.file = null;
+        cache.stamp = null;
+        cache.value = null;
+      }
+      return null;
+    }
     if (!fresh && cache.file === file && cache.value) return cache.value;
     // JSON.parse errors may contain secrets. Do not forward their message.
     throw Error(path.basename(file) + " is corrupt or unavailable, refusing to overwrite");
@@ -307,7 +333,18 @@ export function writeSettings(file, obj) {
     } finally {
       fs.closeSync(fd);
     }
-    fs.renameSync(tmp, file);
+    for (let attempt = 0; ; attempt++) {
+      try {
+        fs.renameSync(tmp, file);
+        break;
+      } catch (err) {
+        if (process.platform === "win32" && (err?.code === "EPERM" || err?.code === "EACCES") && attempt < 5) {
+          sleepSync(15 * (attempt + 1));
+          continue;
+        }
+        throw err;
+      }
+    }
   } catch (err) {
     try { fs.unlinkSync(tmp); } catch {}
     throw err;
@@ -316,28 +353,33 @@ export function writeSettings(file, obj) {
 
 const configCache = {};
 const snapshots = new WeakMap();
-const groupIds = list => Array.isArray(list) ? list.map(g => String(g).trim()).filter(Boolean) : [];
-const configShape = cfg => cfg.accounts == null || (record(cfg.accounts) && Object.values(cfg.accounts).every(record));
+const groupIds = (list) => (Array.isArray(list) ? list.map((g) => String(g).trim()).filter(Boolean) : []);
+const configShape = (cfg) => cfg.accounts == null || (record(cfg.accounts) && Object.values(cfg.accounts).every(record));
 
 function effectiveConfig(parsed) {
   const activeQQ = String(parsed?.botQQ || "").trim();
-  const accounts = { ...parsed.accounts };
+  const accounts = parsed?.accounts && typeof parsed.accounts === "object" ? parsed.accounts : {};
+  const accountEntries = Object.values(accounts);
   let accountOverlay = {};
   if (activeQQ && /^\d{5,15}$/.test(activeQQ)) {
     if (accounts[activeQQ] && typeof accounts[activeQQ] === "object") {
-      // Only the account active at upgrade inherits formerly global choices.
-      // Seed its in-memory profile before the first switch, even if that switch
-      // is the first save. A new or inactive account always uses its own values.
-      const profile = { ...accounts[activeQQ] };
-      for (const key of NEW_ACCOUNT_KEYS) {
-        if (!Object.hasOwn(profile, key) && Object.hasOwn(parsed, key)) profile[key] = parsed[key];
+      // On first migration of newly account-scoped keys, let the active account inherit
+      // top-level values only while no account record has persisted those keys yet.
+      const migrationFallback = { ...DEFAULT_CONFIG };
+      for (const k of NEW_ACCOUNT_KEYS) {
+        if (parsed && Object.prototype.hasOwnProperty.call(parsed, k)
+            && accountEntries.every((acc) => !Object.prototype.hasOwnProperty.call(acc, k))) {
+          migrationFallback[k] = parsed[k];
+        }
       }
-      accounts[activeQQ] = profile;
-      accountOverlay = pickAccountScoped(profile);
-    } else if (Object.keys(accounts).length > 0) {
+      accountOverlay = pickAccountScoped(accounts[activeQQ], migrationFallback);
+    } else if (accountEntries.length > 0) {
       // Brand new account while other accounts already exist -> start clean
       accountOverlay = pickAccountScoped(DEFAULT_CONFIG);
     }
+  } else if (accountEntries.length > 0) {
+    // Clearing botQQ must not expose a previous account's scoped permissions at top level.
+    accountOverlay = pickAccountScoped(DEFAULT_CONFIG);
   }
   const merged = {
     ...DEFAULT_CONFIG,
@@ -345,15 +387,30 @@ function effectiveConfig(parsed) {
     ...accountOverlay,
   };
   // Preserve custom limits saved before the batching option existed.
-  if (typeof parsed.workingMemoryBatchEnabled !== "boolean" && Number(merged.workingMemoryTurns) !== 10) {
+  if (typeof parsed?.workingMemoryBatchEnabled !== "boolean" && Number(merged.workingMemoryTurns) !== 10) {
     merged.workingMemoryBatchEnabled = false;
   }
-  // Stop exposing the obsolete threshold without rewriting settings on startup.
-  delete merged.memoryCrystallizeMinHitDays;
+  // Stop exposing retired keys without rewriting settings on startup.
+  for (const key of RETIRED_CONFIG_KEYS) delete merged[key];
+  // Hepcat GPT runs exclusively on the native OpenAI Responses API backend.
+  merged.agentBackend = "openai";
   merged.accounts = accounts;
   merged.allowedGroups = groupIds(merged.allowedGroups);
   merged.memoryLeftGroups = groupIds(merged.memoryLeftGroups);
+  merged.ignoredBotIds = groupIds(merged.ignoredBotIds).filter((id) => /^\d{5,15}$/.test(id));
+  merged.memoryOtherBotIds = groupIds(merged.memoryOtherBotIds).filter((id) => /^\d{5,15}$/.test(id));
   merged.groupChimeOverrides = normalizeGroupChimeOverrides(merged.groupChimeOverrides);
+  merged.chatIdleRotateMin = normalizeChatIdleRotateMin(merged.chatIdleRotateMin);
+  if (merged.modelFamily && isKnownModelFamily(merged.modelFamily)) {
+    merged.modelFamily = normalizeModelFamily(merged.modelFamily);
+  }
+  if (merged.chatModels && typeof merged.chatModels === "object" && !Array.isArray(merged.chatModels)) {
+    const cleanOverrides = {};
+    for (const [k, v] of Object.entries(merged.chatModels)) {
+      cleanOverrides[k] = typeof v === "string" ? canonicalizeGeminiModelId(v) : v;
+    }
+    merged.chatModels = cleanOverrides;
+  }
   return merged;
 }
 
@@ -371,8 +428,8 @@ function readConfig(file, fresh = false) {
   return readSettings(file, configCache, { fresh, validate: configShape });
 }
 
-export function loadConfig() {
-  const file = getConfigPath();
+function currentSettings() {
+  const file = path.join(dataDirPath(), "bot-config.json");
   let raw = readConfig(file);
   if (raw === null) {
     raw = withSettingsLock(() => {
@@ -385,8 +442,24 @@ export function loadConfig() {
   if (raw !== configCache.previous) {
     configCache.previous = raw;
     configCache.base = effectiveConfig(raw);
+    const { botQQ, allowAllGroups, allowedGroups, memoryLeftGroups } = configCache.base;
+    configCache.access = Object.freeze({
+      botQQ: String(botQQ || ""), allowAllGroups: !!allowAllGroups,
+      allowedGroups: Object.freeze([...allowedGroups]), memoryLeftGroups: Object.freeze([...memoryLeftGroups]),
+    });
   }
-  return snapshot(file, configCache.base);
+  return configCache;
+}
+
+export function loadConfig() {
+  const { file, base } = currentSettings();
+  return snapshot(file, base);
+}
+
+// The memory access check must observe every file replacement, including writes
+// by the panel. It needs no writable snapshot, unrelated account or credential.
+export function memorySettings() {
+  return currentSettings().access;
 }
 
 // Replay only the writer's changes on the latest locked data. Map updates
@@ -394,26 +467,26 @@ export function loadConfig() {
 function mergeDelta(live, before, after, top = false) {
   const result = new Map(Object.entries(live));
   for (const [key, value] of Object.entries(after)) {
-    const old = Object.hasOwn(before,key) ? before[key] : undefined;
-    if (isDeepStrictEqual(value,old)) continue;
+    const old = Object.hasOwn(before, key) ? before[key] : undefined;
+    if (isDeepStrictEqual(value, old)) continue;
     const current = result.get(key);
     if ((key === "allowedGroups" || key === "memoryLeftGroups") && Array.isArray(value) &&
-        Array.isArray(old) && Array.isArray(current) && !isDeepStrictEqual(current,old)) {
+        Array.isArray(old) && Array.isArray(current) && !isDeepStrictEqual(current, old)) {
       const removed = new Set(groupIds(old));
       const merged = new Set(groupIds(current));
       for (const group of new Set(groupIds(value))) {
         if (!removed.delete(group)) merged.add(group);
       }
       for (const group of removed) merged.delete(group);
-      result.set(key,[...merged]);
+      result.set(key, [...merged]);
     } else if (record(value) && record(current) && (record(old) || old === undefined)) {
-      result.set(key, mergeDelta(current,old || {},value));
+      result.set(key, mergeDelta(current, old || {}, value));
     } else {
-      result.set(key,value);
+      result.set(key, value);
     }
   }
   if (!top) {
-    for (const key of Object.keys(before)) if (!Object.hasOwn(after,key)) result.delete(key);
+    for (const key of Object.keys(before)) if (!Object.hasOwn(after, key)) result.delete(key);
   }
   return Object.fromEntries(result);
 }
@@ -425,43 +498,57 @@ export function saveConfig(nextCfg) {
   const state = direct || snapshots.get(nextCfg.accounts);
   if (state && state.file !== file) throw Error("Configuration directory changed");
   return withSettingsLock(() => {
-    const prevRaw = readConfig(file,true) || {};
-    const live = effectiveConfig(prevRaw);
+    const prevRaw = readConfig(file, true);
+    const live = effectiveConfig(prevRaw || {});
     const prevQQ = String(live.botQQ || "").trim();
     // Saving the original object directly can restore a temporary local override.
-    const base = direct?.lastRequest || state?.base || {};
-    if (state && String(base.botQQ || "").trim() !== prevQQ)
+    // When the config file was deleted externally (prevRaw === null), rebuild cleanly from nextCfg.
+    const base = prevRaw === null ? {} : (direct?.lastRequest || state?.base || {});
+    if (prevRaw !== null && state && String(base.botQQ || "").trim() !== prevQQ) {
       throw Error("Active account changed, reload before saving");
-    const effectiveNext = mergeDelta(live,base,nextCfg,true);
+    }
+    const effectiveNext = mergeDelta(live, base, nextCfg, true);
     const nextQQ = String(effectiveNext.botQQ ?? prevQQ).trim();
     const accounts = { ...effectiveNext.accounts };
-    if (/^\d{5,15}$/.test(nextQQ)) {
-      if (prevQQ !== nextQQ) {
-        if (/^\d{5,15}$/.test(prevQQ) && !accounts[prevQQ]) accounts[prevQQ] = pickAccountScoped(live);
+    if (prevQQ !== nextQQ) {
+      if (/^\d{5,15}$/.test(prevQQ)) {
+        accounts[prevQQ] = { ...accounts[prevQQ], ...pickAccountScoped(live) };
+      }
+      if (/^\d{5,15}$/.test(nextQQ)) {
         // A first binding may inherit the draft. Never carry a previous
         // account's permissions or departure history to a new account.
         const firstBinding = !prevQQ && Object.keys(accounts).length === 0;
-        Object.assign(effectiveNext,pickAccountScoped(accounts[nextQQ] || (firstBinding ? effectiveNext : DEFAULT_CONFIG)));
+        Object.assign(effectiveNext, pickAccountScoped(accounts[nextQQ] || (firstBinding ? effectiveNext : DEFAULT_CONFIG)));
+      } else {
+        Object.assign(effectiveNext, pickAccountScoped(DEFAULT_CONFIG));
       }
+    }
+    if (/^\d{5,15}$/.test(nextQQ)) {
       accounts[nextQQ] = { ...accounts[nextQQ], ...pickAccountScoped(effectiveNext) };
     }
     const merged = effectiveConfig({ ...effectiveNext, botQQ: nextQQ, accounts });
     const requested = state && structuredClone(nextCfg);
     const value = structuredClone(merged);
-    writeSettings(file,merged);
+    writeSettings(file, merged);
     if (state) state.lastRequest = requested;
     // Make the just-persisted values available as a corruption fallback.
-    Object.assign(configCache,{ file, stamp: null, value });
-    return snapshot(file,configCache.value);
+    Object.assign(configCache, { file, stamp: null, value });
+    return snapshot(file, configCache.value);
   });
 }
 
+export function canonicalizeGeminiModelId(raw) {
+  return String(raw || "")
+    .trim()
+    .replace(/^gemini-4-(neon|carbon|hydrogen|helium)(?=-|$)/i, (_, fam) => `gemini-${fam.toLowerCase()}`);
+}
+
 export const MODEL_PLACEHOLDER_MAP = {
-  "gemini-4-hydrogen": {
-    low: "gemini-4-hydrogen-low",
-    medium: "gemini-4-hydrogen-medium",
-    high: "gemini-4-hydrogen-high",
-    xhigh: "gemini-4-hydrogen-xhigh",
+  "gemini-hydrogen": {
+    low: "gemini-hydrogen-low",
+    medium: "gemini-hydrogen-medium",
+    high: "gemini-hydrogen-high",
+    xhigh: "gemini-hydrogen-xhigh",
   },
   "gemini-helium": {
     low: "gemini-helium-low",
@@ -469,17 +556,17 @@ export const MODEL_PLACEHOLDER_MAP = {
     high: "gemini-helium-high",
     xhigh: "gemini-helium-xhigh",
   },
-  "gemini-4-carbon": {
-    low: "gemini-4-carbon-low",
-    medium: "gemini-4-carbon-medium",
-    high: "gemini-4-carbon-high",
-    xhigh: "gemini-4-carbon-high",
+  "gemini-carbon": {
+    low: "gemini-carbon-low",
+    medium: "gemini-carbon-medium",
+    high: "gemini-carbon-high",
+    xhigh: "gemini-carbon-high",
   },
-  "gemini-4-neon": {
-    low: "gemini-4-neon-low",
-    medium: "gemini-4-neon-medium",
-    high: "gemini-4-neon-high",
-    xhigh: "gemini-4-neon-xhigh",
+  "gemini-neon": {
+    low: "gemini-neon-low",
+    medium: "gemini-neon-medium",
+    high: "gemini-neon-high",
+    xhigh: "gemini-neon-xhigh",
   },
   "claude-sonnet-5.5": {
     low: "claude-sonnet-5-5-low",
@@ -496,18 +583,23 @@ export const MODEL_PLACEHOLDER_MAP = {
 };
 
 const MODEL_FAMILY_ALIASES = {
-  neon: "gemini-4-neon",
-  "gemini-neon": "gemini-4-neon",
-  g4n: "gemini-4-neon",
-  hydrogen: "gemini-4-hydrogen",
-  hydro: "gemini-4-hydrogen",
-  g4h: "gemini-4-hydrogen",
+  neon: "gemini-neon",
+  "gemini-4-neon": "gemini-neon",
+  g4n: "gemini-neon",
+  gn: "gemini-neon",
+  hydrogen: "gemini-hydrogen",
+  "gemini-4-hydrogen": "gemini-hydrogen",
+  hydro: "gemini-hydrogen",
+  g4h: "gemini-hydrogen",
+  gh: "gemini-hydrogen",
   helium: "gemini-helium",
   "gemini-4-helium": "gemini-helium",
   he: "gemini-helium",
   g4he: "gemini-helium",
-  carbon: "gemini-4-carbon",
-  g4c: "gemini-4-carbon",
+  carbon: "gemini-carbon",
+  "gemini-4-carbon": "gemini-carbon",
+  g4c: "gemini-carbon",
+  gc: "gemini-carbon",
   opus: "claude-opus-5.5",
   "claude-opus": "claude-opus-5.5",
   sonnet: "claude-sonnet-5.5",
@@ -515,7 +607,6 @@ const MODEL_FAMILY_ALIASES = {
 };
 
 export const VALID_THINKING_LEVELS = Object.freeze(["low", "medium", "high", "xhigh"]);
-
 export const VALID_OPENAI_EFFORTS = Object.freeze(["none", "low", "medium", "high", "xhigh", "max"]);
 
 export const OPENAI_PRESET_MODELS = Object.freeze([
@@ -625,12 +716,8 @@ export function normalizeModelFamily(raw) {
   return key;
 }
 
-export function isOpenAiBackend(cfg = null) {
-  const envMode = String(process.env.HEPCAT_BACKEND || "").trim().toLowerCase();
-  if (envMode === "openai") return true;
-  if (envMode === "acp" || envMode === "agentapi") return false;
-  const cfgMode = String(cfg?.agentBackend || "").trim().toLowerCase();
-  return cfgMode === "openai";
+export function isOpenAiBackend(_cfg = null) {
+  return true;
 }
 
 export function maskSecretPreview(raw) {
@@ -641,16 +728,7 @@ export function maskSecretPreview(raw) {
 }
 
 export function resolveModelId(cfg = loadConfig()) {
-  if (isOpenAiBackend(cfg)) {
-    return String(cfg?.openaiModel || process.env.OPENAI_MODEL || "gpt-4.1").trim() || "gpt-4.1";
-  }
-  const family = normalizeModelFamily(cfg.modelFamily || "gemini-helium");
-  const level = String(cfg.thinkingLevel || "low").trim().toLowerCase();
-  const table = MODEL_PLACEHOLDER_MAP[family];
-  if (table) {
-    return table[level] || table.low || "gemini-helium-low";
-  }
-  return "gemini-helium-low";
+  return String(cfg?.openaiModel || process.env.OPENAI_MODEL || "gpt-4.1").trim() || "gpt-4.1";
 }
 
 function normalizeWsPath(p) {

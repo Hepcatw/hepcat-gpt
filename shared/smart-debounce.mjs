@@ -1,13 +1,14 @@
 // Smart message-completeness debounce powered by shared local debouncer-small ONNX classifier.
-// Inspired by AuraBot's two-tier (quietUntil / incomplete + maxWait cap) strategy:
-//   - Complete utterance (score >= 0.8): normal base debounce (default 5s)
-//   - Incomplete / lead-in / media-without-caption / short fragment burst: extended wait (default 15s)
-//   - Hard cap from first buffered message: maxWaitMs (default 50s)
+// Pure structural gates + local /complete ONNX scoring (zero natural-language regex rules):
+//   1. Disabled or zero base delay -> use explicit configured delay
+//   2. Pure media/forward without text -> extended wait for caption (awaiting_caption)
+//   3. Ordinary text -> debouncer-small ONNX /complete score against threshold
+//   4. Max wait window reached -> finish waiting immediately
 
 import { existsSync } from "node:fs";
 import {
-  SHARED_ML_SOCK,
   ensureSharedMlDaemon,
+  getDebounceSocketPath,
   requestSharedMlDaemon,
 } from "./local-vector.mjs";
 
@@ -15,35 +16,22 @@ export const SMART_DEBOUNCE_THRESHOLD = 0.8;
 export const DEFAULT_SMART_INCOMPLETE_MS = 15_000;
 export const DEFAULT_SMART_MAX_WAIT_MS = 50_000;
 
-export function isConversationLeadIn(text) {
-  const clean = String(text || "").trim();
-  if (!clean) return false;
-  return /^(?:[哦噢喔哎诶啊嗯][，,、 ]*)?(?:对了|我(?:突然|刚刚|刚才)?想起来了|我想说(?:的是)?|我想问(?:你)?(?:个事|一下)?|是这样的|就是|比如(?:说)?|还有(?:一件事|个事)|话说|顺便(?:说一下|问一下|提一句)?|等一下|等会)[，,。.…：:\s]*$/u.test(clean);
-}
-
-export function isShortHanFragment(text) {
-  const clean = String(text || "").trim();
-  return /^\p{Script=Han}{1,4}$/u.test(clean);
-}
-
-export function hasExplicitEnding(text) {
-  const clean = String(text || "").trim();
-  if (!clean) return false;
-  return /[。！？!?～~了啦吗呢吧呀嘛哦喔哟哈啊的]$/u.test(clean)
-    || /^(?:好的?|收到|谢谢|明白|可以|没错|嗯嗯?|ok|okay)$/iu.test(clean);
-}
-
 export async function scoreMessageCompleteness(text) {
   const clean = String(text || "").trim();
   if (!clean) return null;
+  const sockPath = getDebounceSocketPath();
+  if (!existsSync(sockPath)) {
+    const started = await ensureSharedMlDaemon();
+    if (!started) return null;
+  }
   try {
-    if (!existsSync(SHARED_ML_SOCK)) {
-      await ensureSharedMlDaemon();
-    }
-    if (!existsSync(SHARED_ML_SOCK)) return null;
     const resp = await requestSharedMlDaemon("/complete", { text: clean }, 2500);
     return typeof resp?.score === "number" && Number.isFinite(resp.score) ? resp.score : null;
-  } catch {
+  } catch (err) {
+    // Retry spawn ONLY on ENOENT/ECONNREFUSED; fast-fail on timeout or HTTP 503.
+    if (err?.code !== "ENOENT" && err?.code !== "ECONNREFUSED") {
+      return null;
+    }
     const started = await ensureSharedMlDaemon();
     if (!started) return null;
     try {
@@ -68,8 +56,11 @@ export function stripMediaPlaceholders(text) {
  * Returns { delayMs, reason, score }.
  */
 export async function evaluateSmartDebounceDelay({
+  enabled = true,
   texts = [],
   latestText = "",
+  plainTexts = null,
+  latestPlainText = undefined,
   hasMedia = false,
   baseDelayMs = 5000,
   incompleteDelayMs = DEFAULT_SMART_INCOMPLETE_MS,
@@ -77,6 +68,8 @@ export async function evaluateSmartDebounceDelay({
   firstAtMs = Date.now(),
   nowMs = Date.now(),
   threshold = SMART_DEBOUNCE_THRESHOLD,
+  scoreFn = scoreMessageCompleteness,
+  scorer = null,
 } = {}) {
   const safeBase = Math.max(0, Number(baseDelayMs) || 0);
   const safeIncomplete = Math.max(safeBase, Number(incompleteDelayMs) || DEFAULT_SMART_INCOMPLETE_MS);
@@ -84,62 +77,64 @@ export async function evaluateSmartDebounceDelay({
   const remainingCap = Math.max(0, (firstAtMs + safeMaxWait) - nowMs);
   const clampDelay = (ms) => Math.max(0, Math.min(ms, remainingCap));
 
+  if (enabled === false) {
+    return { delayMs: clampDelay(safeBase), reason: "disabled", score: null };
+  }
+
   if (safeBase === 0) {
     return { delayMs: 0, reason: "zero_delay", score: null };
   }
 
-  const cleanList = (texts || []).map((t) => stripMediaPlaceholders(t)).filter(Boolean);
-  const cleanLatest = stripMediaPlaceholders(latestText || cleanList[cleanList.length - 1] || "");
+  if (remainingCap <= 0) {
+    return { delayMs: 0, reason: "max_wait_reached", score: null };
+  }
 
-  // 1. Media/forward without caption -> wait longer for user's follow-up text
+  const cleanList = Array.isArray(plainTexts)
+    ? plainTexts.map((t) => String(t || "").replace(/\s+/g, " ").trim()).filter(Boolean)
+    : (texts || []).map((t) => stripMediaPlaceholders(t)).filter(Boolean);
+  const cleanLatest = typeof latestPlainText === "string"
+    ? latestPlainText.replace(/\s+/g, " ").trim()
+    : stripMediaPlaceholders(latestText || cleanList[cleanList.length - 1] || "");
+
+  // 1. Pure media/forward without caption -> wait for user's follow-up text
   if (hasMedia && !cleanLatest) {
     return { delayMs: clampDelay(safeIncomplete), reason: "awaiting_caption", score: null };
   }
 
-  // 2. Explicit conversation lead-in ("对了", "我想说的是", "还有一件事")
-  if (cleanLatest && isConversationLeadIn(cleanLatest)) {
-    return { delayMs: clampDelay(safeIncomplete), reason: "lead_in", score: null };
-  }
-
-  // 3. Consecutive short 1-4 Han fragments without sentence ending (e.g. 3+ short bursts)
-  let shortRun = 0;
-  for (let i = cleanList.length - 1; i >= 0; i--) {
-    if (isShortHanFragment(cleanList[i])) shortRun += 1;
-    else break;
-  }
-  const explicitEnd = hasExplicitEnding(cleanLatest);
-  if (shortRun >= 3 && !explicitEnd) {
-    return { delayMs: clampDelay(safeIncomplete), reason: `short_fragment_run(${shortRun})`, score: null };
-  }
-
-  if (!cleanLatest) {
+  const combined = cleanList.join("\n").slice(-240) || cleanLatest;
+  if (!combined) {
     return { delayMs: clampDelay(safeBase), reason: "empty_text", score: null };
   }
 
-  // 4. Local debouncer-small ONNX completeness scoring
-  const combined = cleanList.join("\n").slice(-240) || cleanLatest;
-  const score = await scoreMessageCompleteness(combined);
+  // 2. Local debouncer-small ONNX completeness scoring (no language-rule bypasses)
+  const scorerImpl = typeof scorer === "function"
+    ? scorer
+    : (typeof scoreFn === "function" ? scoreFn : scoreMessageCompleteness);
+  let score = null;
+  try {
+    const rawScore = await scorerImpl(combined);
+    score = typeof rawScore === "number" && Number.isFinite(rawScore) ? rawScore : null;
+  } catch {
+    score = null;
+  }
+
   if (score === null) {
     return { delayMs: clampDelay(safeBase), reason: "model_unavailable", score: null };
   }
 
-  let effectiveScore = score;
-  if (cleanList.length >= 2 && isShortHanFragment(cleanLatest) && !explicitEnd && score >= threshold) {
-    const tailScore = await scoreMessageCompleteness(cleanLatest);
-    if (tailScore !== null) effectiveScore = Math.min(score, tailScore);
-  }
-
-  if (effectiveScore < threshold) {
+  if (score < threshold) {
     return {
       delayMs: clampDelay(safeIncomplete),
-      reason: `incomplete(score=${effectiveScore.toFixed(2)})`,
-      score: effectiveScore,
+      reason: `incomplete(score=${score.toFixed(2)})`,
+      score,
     };
   }
 
   return {
     delayMs: clampDelay(safeBase),
-    reason: `complete(score=${effectiveScore.toFixed(2)})`,
-    score: effectiveScore,
+    reason: `complete(score=${score.toFixed(2)})`,
+    score,
   };
 }
+
+export const computeSmartDebounceDelay = evaluateSmartDebounceDelay;

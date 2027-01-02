@@ -3,11 +3,12 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { extractAngleTagsOutsideCode } from "./code-spans.mjs";
 import { getDataDir, loadConfig } from "./config.mjs";
 import { inSavepoint, rowsOf } from "./sqlite-helpers.mjs";
 import { collectMimicSources, fingerprint, mimicSourcesAllowed, readMimicSources, saveMimicSources } from "./mimic-privacy.mjs";
 import { getAppMeta, getDb, getForgetVersion, hasSensitiveSecret, isNoMemoryUser, setAppMeta } from "./memory.mjs";
-import { getUserPersonasDir, sanitizePersonaId } from "./personas.mjs";
+import { getPersona, getUserPersonasDir, sanitizePersonaId } from "./personas.mjs";
 
 const AUTO_MIN_NEW_MSGS = 30;
 const AUTO_MIN_INTERVAL_MS = 6 * 60 * 60 * 1000;
@@ -124,6 +125,34 @@ function pending(cfg, kind) {
   return draftState(cfg,kind).draft || null;
 }
 
+const CONTROL_PROTOCOL_TAGS = ["mem", "reply", "sticker", "draw", "think", "react", "affinity", "voice"];
+const CONTROL_PROTOCOL_PREFIXES = [
+  "<!--",
+  "[qq_bridge]",
+  "<mem:",
+  "<reply:",
+  "<sticker:",
+  "<draw:",
+  "<think:",
+  "<think>",
+  "</think>",
+  "<react:",
+  "<affinity",
+  "<voice>",
+  "<voice:",
+  "</voice>",
+];
+
+function hasControlProtocolToken(raw) {
+  const text = String(raw || "");
+  if (!text) return false;
+  if (extractAngleTagsOutsideCode(text, CONTROL_PROTOCOL_TAGS, { allowBare: true, strip: false }).tags.length > 0) {
+    return true;
+  }
+  const lower = text.toLowerCase();
+  return CONTROL_PROTOCOL_PREFIXES.some((tok) => lower.includes(tok));
+}
+
 function propose(cfg, kind, original, changes, version, sampleCount, refs, progress) {
   const db = getDb();
   return inSavepoint(db,()=>{
@@ -132,7 +161,8 @@ function propose(cfg, kind, original, changes, version, sampleCount, refs, progr
     }
     if (draftState(cfg,kind).blocked || (kind==="delta" && approvedState(cfg).blocked)) return restricted();
     const payload = JSON.stringify(changes);
-    if (hasSensitiveSecret(payload) || /<!--|<mem:|<reply:|<sticker:|\[QQ_BRIDGE\]/i.test(payload)) {
+    const values = Object.values(changes || {}).filter((v) => typeof v === "string");
+    if (hasSensitiveSecret(payload) || hasControlProtocolToken(payload) || values.some(hasControlProtocolToken)) {
       return {ok:false,reason:"候选包含敏感信息或控制标记"};
     }
     const draft = { id:randomUUID(), kind, createdAt:Date.now(), sampleCount, base:fingerprint(original), ...changes };
@@ -143,27 +173,6 @@ function propose(cfg, kind, original, changes, version, sampleCount, refs, progr
     }
     return {ok:true, pending:true, draft};
   });
-}
-
-// One-time, on-device upgrade. An old automatic delta is never approved by
-// copying it to a new path. Keep the original file and offer one review.
-export function stageLegacyMimicNote(cfg = loadConfig()) {
-  return inSavepoint(getDb(),()=>stageIfUnseen(cfg));
-}
-
-function stageIfUnseen(cfg) {
-  const file = path.join(getDataDir(), "mimic-style-delta.md");
-  const key = "phone_legacy_mimic_v1";
-  if (getAppMeta(key) || !fs.lstatSync(file,{throwIfNoEntry:false})?.isFile()) return "absent-or-handled";
-  if (!cfg.mimicUserQQ || cfg.mimicStyleEnabled===false || isNoMemoryUser(cfg.mimicUserQQ)
-      || getAppMeta(pendingKey(cfg,"delta")) || getAppMeta("mimic_approved:"+styleOwner(cfg))
-      || !mimicSourcesAllowed(getDb(),cfg,null)) return "ineligible";
-  const note = fs.readFileSync(file,"utf8").trim();
-  if (!note || note.length>1600) return "invalid-length";
-  const result = propose(cfg,"delta","",{text:note},getForgetVersion(),0);
-  if (!result.ok) return "rejected";
-  setAppMeta(key,"1");
-  return "pending";
 }
 
 // Only the operator action passes a candidate ID. A stale panel cannot approve
@@ -205,11 +214,11 @@ function sampleRows(cfg, uid, {after=0,limit=180,latest=false,count=false,clean=
   if (!uid || isNoMemoryUser(uid)) return count ? 0 : [];
   const groups = (cfg.allowedGroups || []).map(id => "group:"+id);
   if (!cfg.allowAllGroups && !groups.length) return count ? 0 : [];
-  const bot = String(cfg.botQQ || "");
-  const legacy = Object.keys(cfg.accounts || {}).every(id => id === bot) ? 1 : 0;
+  const bot = String(cfg.botQQ || "").trim();
+  if (!bot) return count ? 0 : [];
   const where = cfg.allowAllGroups ? "chat_key LIKE 'group:%'" : `chat_key IN (${groups.map(()=>"?").join(",")})`;
-  const args = [uid, after, bot, legacy, ...(cfg.allowAllGroups ? [] : groups)];
-  const from = `FROM memory_chat_log WHERE sender_id=? AND id>? AND (bot_id=? OR (bot_id='' AND ?)) AND ${where}`;
+  const args = [uid, after, bot, ...(cfg.allowAllGroups ? [] : groups)];
+  const from = `FROM memory_chat_log WHERE sender_id=? AND id>? AND bot_id=? AND ${where}`;
   if (count) return Number(getDb().prepare("SELECT COUNT(*) AS n " + from).get(...args).n);
   const select = `SELECT id,chat_key,bot_id,text ${from} ORDER BY id ${latest ? "DESC" : "ASC"}`;
   if (!clean) return getDb().prepare(select+" LIMIT ?").all(...args,limit);
@@ -336,30 +345,6 @@ function cleanUtterance(raw) {
   return s;
 }
 
-export function getRecentMimicSamples(userId, { limit = 18, minLen = 2, maxLen = 28, cfg = loadConfig() } = {}) {
-  const uid = String(userId || "").trim();
-  if (!uid) return [];
-  try {
-    const rows = sampleRows(cfg,uid,{latest:true});
-    const seen = new Set();
-    const picked = [];
-    for (const r of rows) {
-      const s = cleanUtterance(r.text);
-      if (!s) continue;
-      const len = [...s].length;
-      if (len < minLen || len > maxLen) continue;
-      const key = s.toLowerCase();
-      if (seen.has(key)) continue;
-      seen.add(key);
-      picked.push(s);
-      if (picked.length >= limit) break;
-    }
-    return picked.reverse();
-  } catch {
-    return [];
-  }
-}
-
 export function isMimicTargetRecentlyActive(chatKey, cfg = {}, now = Date.now()) {
   if (cfg?.mimicStyleEnabled === false) return false;
   const uid = String(cfg?.mimicUserQQ || "").trim();
@@ -417,7 +402,16 @@ export function getMimicStatus(cfg = {}) {
     const cardLastId = Number(getAppMeta("mimic_card_last_log_id_"+styleOwner(cfg))) || 0;
     base.pendingCount = sampleRows(cfg,uid,{after:lastId,limit:250,latest:true}).filter(r=>cleanUtterance(r.text).length>=2).length;
     base.cardPendingCount = sampleRows(cfg,uid,{after:cardLastId,limit:400,latest:true}).filter(r=>cleanUtterance(r.text).length>=2).length;
-    base.sampleCount = getRecentMimicSamples(uid,{limit:18,cfg}).length;
+    const seenSamples = new Set();
+    for (const r of sampleRows(cfg, uid, { latest: true })) {
+      const s = cleanUtterance(r.text);
+      if (!s) continue;
+      const len = [...s].length;
+      if (len < 2 || len > 28) continue;
+      seenSamples.add(s.toLowerCase());
+      if (seenSamples.size >= 18) break;
+    }
+    base.sampleCount = seenSamples.size;
     return base;
   } catch {
     return base;
@@ -511,13 +505,13 @@ export async function runMimicStyleEvolution(cfg = {}, { customSummarizeFn = nul
 }
 
 const CARD_EVOLVE_SYSTEM = [
-  "你是一个 QQ 人设卡「活区」增量维护器，只负责在严格定长上限内更新两个区块，绝对不能破坏人物原有零标点极短碎句风格。",
+  "你是一个 QQ 人设卡「活区」增量维护器，只负责在严格定长上限内更新两个区块，保持人物原有说话风格与标点习惯。",
   "请严格只输出一个合法 JSON 对象（不要用 markdown 代码块，不要解释）：",
   '{ "focus": "- **当前主玩游戏与近期焦点**：...", "fewShots": [ { "user": "群友原话或概括", "reply": "本尊原味短句1 ||| 短句2" } ] }',
   "硬性约束：",
   "1. focus：仅一行，以 `- **当前主玩游戏与近期焦点**：` 开头，总字数 40~220 字。基于新发言更新他最近真正爱玩的游戏/流派/关注焦点，过时的可精简或替换，没变化则保持。",
   "2. fewShots：严格保持 8 组！从「现有 8 组范例」里保留最经典的 5~6 组，只把最旧/最过时的 2~3 组替换成「近期真实对话片段」里最传神、最地道的新对话。",
-  "3. fewShots 每组 reply 必须严格遵守零标点（严禁出现 ，。！~…、），单段 2~14 字，多条气泡用 ` ||| ` 分隔；且 8 组里带「喵」的最多 2 组，严禁堆砌口癖。",
+  "3. fewShots 每组 reply 遵循目标人物原有说话节奏与表达习惯，单段简洁自然，多条气泡用 ` ||| ` 分隔，避免机械堆砌口癖。",
 ].join("\n");
 
 function parseJsonObjectLoose(raw) {
@@ -536,10 +530,10 @@ function parseJsonObjectLoose(raw) {
 
 function sanitizeFewShotReply(raw) {
   return String(raw || "")
-    .replace(/[，。！~～…、；;]/g, " ")
-    .replace(/\s*\|\|\|\s*/g, " ||| ")
-    .replace(/[ \t]{2,}/g, " ")
-    .trim();
+    .split("|||")
+    .map((seg) => seg.trim().split(/\s+/).filter(Boolean).join(" "))
+    .filter(Boolean)
+    .join(" ||| ");
 }
 
 function collectRecentDialogSnippets(db, cfg, uid, afterId, limit = 180) {
@@ -647,7 +641,19 @@ export async function runPersonaCardEvolution(cfg = {}, { customSummarizeFn = nu
     return { ok: false, ran: false, reason: `Few-Shot 数量校验未通过（得到 ${cleanPairs.length} 组，需 6~8 组），已保护原卡` };
   }
 
-  const nextFewShotText = cleanPairs.map((p) => `群友：${p.user}\n小哈：${p.reply}`).join("\n\n");
+  let replyPrefix = "";
+  for (const line of String(curFewShot || "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean)) {
+    const m = line.match(/^([^：:\s]{1,16})[：:]/);
+    if (m && m[1] && !/^(?:群友|用户|对方|user|路人|提问)$/i.test(m[1])) {
+      replyPrefix = m[1];
+      break;
+    }
+  }
+  if (!replyPrefix) {
+    const personaObj = getPersona(personaId);
+    replyPrefix = String(personaObj?.name || cfg?.botName || "我").trim() || "我";
+  }
+  const nextFewShotText = cleanPairs.map((p) => `群友：${p.user}\n${replyPrefix}：${p.reply}`).join("\n\n");
   if ([...nextFewShotText].length > 900) {
     return { ok: false, ran: false, reason: "Few-Shot 总字数超限，已保护原卡" };
   }

@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { getDataDir, loadConfig } from "./config.mjs";
+import { getDataDir, loadConfig, withSettingsLock } from "./config.mjs";
 import { getImageInfo } from "./onebot.mjs";
 import { oneBotMediaId, readStickerBytes } from "./media-source.mjs";
 import { parseFirstJsonObject } from "./json-extract.mjs";
@@ -22,8 +22,31 @@ export const NEVER_RANDOM_TAG = "不随机";
 export const DEFAULT_TAGS = ["开心", "卖萌", "生气", "委屈", "无语", "嘲讽", "疑惑", "早晚安"];
 
 const recentStealTimestamps = [];
+let inFlightSteals = 0;
 const runningRecognitions = new Map();
 let pendingLabelChain = Promise.resolve();
+const STICKER_SUMMARY_LABELS = new Set(["动画表情", "表情", "收藏表情", "市场表情"]);
+
+function normalizeSegmentSummary(raw) {
+  const s = String(raw ?? "").trim();
+  if (s.startsWith("[") && s.endsWith("]") && s.length >= 2) {
+    return s.slice(1, -1).trim();
+  }
+  return s;
+}
+
+function resolveStickerLabelBaseUrl(cfg) {
+  let s = String(cfg?.stickerLabelBaseUrl ?? "http://127.0.0.1:3212/v1").trim();
+  while (s.endsWith("/")) s = s.slice(0, -1);
+  return s;
+}
+
+function matchesStickerKey(md5, key) {
+  const id = String(md5 || "").toLowerCase();
+  if (!id || !key) return false;
+  if (id === key) return true;
+  return key.length >= 6 && id.startsWith(key);
+}
 
 export function getStickersDir() {
   const dir = path.join(getDataDir(), "stickers");
@@ -48,8 +71,9 @@ export function isStickerSegment(seg) {
   const sub = String(d.sub_type ?? d.subType ?? "");
   if (sub === "1") return true;
   const summary = String(d.summary ?? "").trim();
-  if (sub === "7" && summary && summary !== "[图片]") return true;
-  if (summary === "[动画表情]" || summary === "[表情]") return true;
+  const normalizedSummary = normalizeSegmentSummary(summary);
+  if (sub === "7" && normalizedSummary && normalizedSummary !== "图片") return true;
+  if (STICKER_SUMMARY_LABELS.has(normalizedSummary)) return true;
   if (d.emoji_id || d.emojiId) return true;
   const rawPath = String(d.file ?? d.url ?? d.path ?? "");
   if (/[\\/]emoji-recv[\\/]/i.test(rawPath)) return true;
@@ -61,22 +85,11 @@ export function extractStickerSegmentsFromEvent(evt) {
   return segs.filter((seg) => isStickerSegment(seg));
 }
 
-// --- AuraBot explicit sticker-request detector ---
-const STICKER_REQUEST_KEYWORDS = [
-  "表情", "表情包", "贴纸", "动图", "梗图", "斗图",
-  "来张图", "发张图", "来个图", "发个图", "发张表情", "来张表情", "整张表情", "换张表情",
-  "发表情", "来表情", "整一个表情", "来个表情", "收图", "存表情",
-];
-const STICKER_REQUEST_EN_RE = /\b(?:stickers?|memes?|gifs?|emojis?)\b/i;
-
+// --- Structural pure-sticker reply detector (never bypasses probability via text keywords) ---
 export function preserveReplyStickers(items = []) {
   if (!Array.isArray(items) || items.length === 0) return false;
   const texts = items.map((m) => String(m?.text || "").trim()).filter(Boolean);
-  if (texts.length > 0 && texts.every((t) => /^(?:\[(?:动画)?表情\]|\[图片\])+$/.test(t))) {
-    return true;
-  }
-  const combined = texts.join("\n");
-  return STICKER_REQUEST_KEYWORDS.some((kw) => combined.includes(kw)) || STICKER_REQUEST_EN_RE.test(combined);
+  return texts.length > 0 && texts.every((t) => /^(?:\[(?:动画|商城)?表情(?::[^\]]*)?\]|\[图片(?::[^\]]*)?\])+$/.test(t));
 }
 
 // --- Image format & dimension inspection (no external deps) ---
@@ -195,7 +208,7 @@ function saveRecognitionCache(map) {
     const arr = Array.from(map.entries())
       .slice(-MAX_RECOGNITION_CACHE)
       .map(([hash, v]) => ({ hash, ...v }));
-    const tmp = `${file}.tmp.${process.pid}`;
+    const tmp = `${file}.tmp.${process.pid}.${crypto.randomUUID()}`;
     fs.writeFileSync(tmp, JSON.stringify(arr, null, 2), "utf8");
     fs.renameSync(tmp, file);
   } catch {}
@@ -216,7 +229,7 @@ function loadLibrary() {
 function saveLibrary(lib) {
   const file = getIndexPath();
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.tmp.${process.pid}`;
+  const tmp = `${file}.tmp.${process.pid}.${crypto.randomUUID()}`;
   fs.writeFileSync(tmp, JSON.stringify({ items: Array.isArray(lib?.items) ? lib.items : [] }, null, 2), "utf8");
   fs.renameSync(tmp, file);
 }
@@ -255,29 +268,30 @@ function toPublicSticker(item) {
   };
 }
 
-// Zero built-in Hepcat cat stickers!
-export function loadBuiltinStickers() {
-  return [];
-}
-
-export function getStickerSemanticTags(sticker) {
-  const out = new Set();
-  if (!sticker) return [];
-  const rawTags = Array.isArray(sticker.tagsList)
-    ? sticker.tagsList
-    : String(sticker.tags || "").split(/[,，、\s]+/);
-  for (const t of rawTags) {
-    const clean = String(t || "").trim();
-    if (clean) out.add(clean);
-  }
-  for (const f of [sticker.category, sticker.subject, sticker.name, sticker.description]) {
-    const clean = String(f || "").trim();
-    if (clean) out.add(clean);
-  }
-  return [...out];
+export function getDrawStartStickerPath() {
+  return "";
 }
 
 // --- GIF to 2x2 grid JPEG for GPT Vision labeling ---
+async function probeGifDurationSec(gifPath) {
+  try {
+    const { stdout } = await execFileAsync(
+      "ffprobe",
+      [
+        "-v", "error",
+        "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        gifPath,
+      ],
+      { timeout: 4000, windowsHide: true },
+    );
+    const sec = Number.parseFloat(String(stdout || "").trim());
+    return Number.isFinite(sec) && sec > 0 ? sec : null;
+  } catch {
+    return null;
+  }
+}
+
 async function prepareImageForVision(buf, mime) {
   if (mime !== "image/gif") {
     return { bytes: buf, mime };
@@ -289,16 +303,20 @@ async function prepareImageForVision(buf, mime) {
   try {
     fs.writeFileSync(inGif, buf);
     try {
+      const durationSec = await probeGifDurationSec(inGif);
+      const sampleFps = durationSec
+        ? Math.min(4, Math.max(0.25, 4 / durationSec)).toFixed(3)
+        : "2";
       await execFileAsync(
         "ffmpeg",
-        ["-y", "-i", inGif, "-vf", "select='not(mod(n,max(1,floor(n/4))))',scale=256:256:force_original_aspect_ratio=decrease,pad=256:256:(ow-iw)/2:(oh-ih)/2:color=white,tile=2x2", "-frames:v", "1", "-q:v", "5", outGrid],
-        { timeout: 12000 },
+        ["-y", "-i", inGif, "-vf", `fps=${sampleFps},scale=256:256:force_original_aspect_ratio=decrease,pad=256:256:(ow-iw)/2:(oh-ih)/2:color=white,tile=2x2`, "-frames:v", "1", "-q:v", "5", outGrid],
+        { timeout: 12000, windowsHide: true },
       );
       if (fs.existsSync(outGrid) && fs.statSync(outGrid).size > 0) {
         return { bytes: fs.readFileSync(outGrid), mime: "image/jpeg", note: "这是一张动态表情的 2x2 关键帧拼图。" };
       }
     } catch {}
-    await execFileAsync("ffmpeg", ["-y", "-i", inGif, "-frames:v", "1", "-q:v", "5", outFirst], { timeout: 10000 });
+    await execFileAsync("ffmpeg", ["-y", "-i", inGif, "-frames:v", "1", "-q:v", "5", outFirst], { timeout: 10000, windowsHide: true });
     if (fs.existsSync(outFirst) && fs.statSync(outFirst).size > 0) {
       return { bytes: fs.readFileSync(outFirst), mime: "image/jpeg", note: "这是一张动态表情的首帧。" };
     }
@@ -311,7 +329,7 @@ async function prepareImageForVision(buf, mime) {
 // --- Local DeepSeek Vision auto-labeling (AuraBot prompt, via 127.0.0.1:3212/v1) ---
 async function captionStickerWithOpenAi(buf, mime, hint = "", { log = () => {} } = {}) {
   const cfg = loadConfig();
-  const baseUrl = String(cfg?.stickerLabelBaseUrl || "http://127.0.0.1:3212/v1").trim().replace(/\/+$/, "");
+  const baseUrl = resolveStickerLabelBaseUrl(cfg);
   const model = String(cfg?.stickerLabelModel || "deepseek-v4.1-flash").trim() || "deepseek-v4.1-flash";
   const apiKey = String(cfg?.stickerLabelApiKey || "").trim();
   if (!baseUrl) return null;
@@ -397,7 +415,7 @@ async function recognizeStickerBuffer(buf, mime, hint = "", { force = false, log
 function enqueueLabelInBackground(md5, { log = () => {} } = {}) {
   const cfg = loadConfig();
   if (cfg.stickerAutoLabelEnabled === false) return;
-  if (!String(cfg?.stickerLabelBaseUrl || "http://127.0.0.1:3212/v1").trim()) return;
+  if (!resolveStickerLabelBaseUrl(cfg)) return;
   pendingLabelChain = pendingLabelChain
     .then(async () => {
       const lib = loadLibrary();
@@ -410,18 +428,23 @@ function enqueueLabelInBackground(md5, { log = () => {} } = {}) {
       if (!mime) return;
       const label = await recognizeStickerBuffer(buf, mime, item.summary || "", { log });
       if (!label?.description) return;
-      const freshLib = loadLibrary();
-      const target = freshLib.items.find((x) => x.md5 === md5);
-      if (!target || target.edited) return;
-      target.description = label.description;
-      target.name = target.name || label.description;
-      if (label.subject) target.subject = label.subject;
-      if (label.category) target.category = label.category;
-      if (!Array.isArray(target.tags) || target.tags.length === 0) {
-        target.tags = label.tags;
+      const updated = withSettingsLock(() => {
+        const freshLib = loadLibrary();
+        const target = freshLib.items.find((x) => x.md5 === md5);
+        if (!target || target.edited) return false;
+        target.description = label.description;
+        target.name = target.name || label.description;
+        if (label.subject) target.subject = label.subject;
+        if (label.category) target.category = label.category;
+        if (!Array.isArray(target.tags) || target.tags.length === 0) {
+          target.tags = label.tags;
+        }
+        saveLibrary(freshLib);
+        return true;
+      });
+      if (updated) {
+        log(`[sticker] Auto-labeled ${md5.slice(0, 8)} -> ${label.description} [${label.category || ""}] (${(label.tags || []).join(",")})`);
       }
-      saveLibrary(freshLib);
-      log(`[sticker] Auto-labeled ${md5.slice(0, 8)} -> ${label.description} [${label.category || ""}] (${(label.tags || []).join(",")})`);
     })
     .catch((err) => log(`[sticker] Background label error: ${err?.message || err}`));
 }
@@ -459,46 +482,62 @@ export async function addStickerFromBuffer(buf, { name = "", tags = [], summary 
     return { ok: false, reason: `size_rejected(${width}x${height},${buf.length}B)` };
   }
   const md5 = crypto.createHash("md5").update(buf).digest("hex");
-  const lib = loadLibrary();
-  const exist = lib.items.find((i) => i.md5 === md5);
-  if (exist) {
-    let changed = false;
-    const cleanTags = Array.isArray(tags) ? tags.map((t) => String(t || "").trim()).filter(Boolean) : [];
-    if (name && !exist.name) { exist.name = String(name).trim().slice(0, 16); changed = true; }
-    if (cleanTags.length && (!Array.isArray(exist.tags) || exist.tags.length === 0)) { exist.tags = cleanTags; changed = true; }
-    if (changed) saveLibrary(lib);
-    return { ok: true, existed: true, sticker: toPublicSticker(exist) };
-  }
-
-  const file = `${from === "auto" ? "steal" : "manual"}-${md5}.${extFromMime(mime)}`;
-  fs.writeFileSync(path.join(getStickersDir(), file), buf);
   const cleanTags = Array.isArray(tags) ? [...new Set(tags.map((t) => String(t || "").trim()).filter(Boolean))] : [];
-  const item = {
-    md5,
-    file,
-    name: String(name || "").trim().slice(0, 16),
-    description: String(name || "").trim().slice(0, 24),
-    subject: "",
-    category: "",
-    tags: cleanTags,
-    summary: String(summary || "").trim().slice(0, 40),
-    width,
-    height,
-    from,
-    sourceChat: String(sourceChat || ""),
-    at: Date.now(),
-    uses: 0,
-    lastUsed: 0,
-    edited: Boolean(name || cleanTags.length),
-  };
-  lib.items.unshift(item);
-  trimLibrary(lib, cfg.stickerMaxLibrary ?? 200);
-  saveLibrary(lib);
+  getStickersDir();
 
-  if (!item.edited) {
+  const writeRes = withSettingsLock(() => {
+    const lib = loadLibrary();
+    const exist = lib.items.find((i) => i.md5 === md5);
+    if (exist) {
+      let changed = false;
+      if (name && !exist.name) {
+        exist.name = String(name).trim().slice(0, 16);
+        changed = true;
+      }
+      if (cleanTags.length > 0) {
+        const existingTags = Array.isArray(exist.tags)
+          ? exist.tags.map((t) => String(t || "").trim()).filter(Boolean)
+          : [];
+        const mergedTags = [...new Set([...existingTags, ...cleanTags])];
+        if (mergedTags.length !== existingTags.length || mergedTags.some((t, idx) => t !== existingTags[idx])) {
+          exist.tags = mergedTags;
+          changed = true;
+        }
+      }
+      if (changed) saveLibrary(lib);
+      return { ok: true, existed: true, sticker: toPublicSticker(exist), needsLabel: false };
+    }
+
+    const file = `${from === "auto" ? "steal" : "manual"}-${md5}.${extFromMime(mime)}`;
+    fs.writeFileSync(path.join(getStickersDir(), file), buf);
+    const item = {
+      md5,
+      file,
+      name: String(name || "").trim().slice(0, 16),
+      description: String(name || "").trim().slice(0, 24),
+      subject: "",
+      category: "",
+      tags: cleanTags,
+      summary: String(summary || "").trim().slice(0, 40),
+      width,
+      height,
+      from,
+      sourceChat: String(sourceChat || ""),
+      at: Date.now(),
+      uses: 0,
+      lastUsed: 0,
+      edited: Boolean(name || cleanTags.length),
+    };
+    lib.items.unshift(item);
+    trimLibrary(lib, cfg.stickerMaxLibrary ?? 200);
+    saveLibrary(lib);
+    return { ok: true, existed: false, sticker: toPublicSticker(item), needsLabel: !item.edited };
+  });
+
+  if (writeRes.needsLabel) {
     enqueueLabelInBackground(md5, { log });
   }
-  return { ok: true, existed: false, sticker: toPublicSticker(item) };
+  return { ok: writeRes.ok, existed: writeRes.existed, sticker: writeRes.sticker };
 }
 
 // --- Passive background sticker stealer (AuraBot-style) ---
@@ -515,43 +554,48 @@ export async function stealStickerSegment(seg, { conn = null, sourceChat = "", i
   while (recentStealTimestamps.length && now - recentStealTimestamps[0] > 3600_000) {
     recentStealTimestamps.shift();
   }
-  if (recentStealTimestamps.length >= maxPerHour) {
+  if (recentStealTimestamps.length + inFlightSteals >= maxPerHour) {
     return { ok: false, reason: "hourly_cap" };
   }
 
-  const d = seg?.data || {};
-  let url = String(d.url || "").trim();
-  if (!url && oneBotMediaId(d.file) && conn) {
-    try {
-      const info = await getImageInfo(conn, d.file);
-      url = String(info?.url || info?.file || "").trim();
-    } catch {}
-  }
-  if (!url && d.file && !oneBotMediaId(d.file)) {
-    url = String(d.file);
-  }
-  if (!url) return { ok: false, reason: "no_url" };
-
-  let buf;
+  inFlightSteals += 1;
   try {
-    buf = await readStickerBytes(url, MAX_STICKER_BYTES);
-  } catch (err) {
-    return { ok: false, reason: `download_failed:${err?.message || err}` };
-  }
+    const d = seg?.data || {};
+    let url = String(d.url || "").trim();
+    if (!url && oneBotMediaId(d.file) && conn) {
+      try {
+        const info = await getImageInfo(conn, d.file);
+        url = String(info?.url || info?.file || "").trim();
+      } catch {}
+    }
+    if (!url && d.file && !oneBotMediaId(d.file)) {
+      url = String(d.file);
+    }
+    if (!url) return { ok: false, reason: "no_url" };
 
-  const summary = stickerLabel(String(d.summary || ""));
-  const res = await addStickerFromBuffer(buf, {
-    summary,
-    from: "auto",
-    sourceChat,
-    skipSizeCheck: false,
-    log,
-  });
-  if (res.ok && !res.existed) {
-    recentStealTimestamps.push(Date.now());
-    log(`[sticker] Stole ${res.sticker.id} (${res.sticker.width}x${res.sticker.height}) from ${sourceChat || "chat"}`);
+    let buf;
+    try {
+      buf = await readStickerBytes(url, MAX_STICKER_BYTES);
+    } catch (err) {
+      return { ok: false, reason: `download_failed:${err?.message || err}` };
+    }
+
+    const summary = stickerLabel(String(d.summary || ""));
+    const res = await addStickerFromBuffer(buf, {
+      summary,
+      from: "auto",
+      sourceChat,
+      skipSizeCheck: false,
+      log,
+    });
+    if (res.ok && !res.existed) {
+      recentStealTimestamps.push(Date.now());
+      log(`[sticker] Stole ${res.sticker.id} (${res.sticker.width}x${res.sticker.height}) from ${sourceChat || "chat"}`);
+    }
+    return res;
+  } finally {
+    inFlightSteals = Math.max(0, inFlightSteals - 1);
   }
-  return res;
 }
 
 // Manual steal from URL (used by /收图 command)
@@ -566,11 +610,7 @@ export async function stealStickerFromUrl({ url, tags = "", note = "", sourceCha
     skipSizeCheck: true,
   });
   if (!res.ok) throw new Error(res.reason || "save sticker failed");
-  return res.sticker;
-}
-
-export function saveSticker({ url, tags = "", note = "", sourceChat = "" }) {
-  return stealStickerFromUrl({ url, tags, note, sourceChat });
+  return { ...res.sticker, existed: Boolean(res.existed) };
 }
 
 // --- Listing, editing, deleting, relabeling ---
@@ -606,6 +646,7 @@ export function summarizeCustomStickerTags() {
     }
   }
   return {
+    total: all.length,
     totalStickers: all.length,
     unlabeledCount: all.filter((s) => !stickerLabel(s.description)).length,
     tags: [...counts.entries()]
@@ -615,17 +656,27 @@ export function summarizeCustomStickerTags() {
 }
 
 export function listAvailableStickerTags() {
-  return summarizeCustomStickerTags().tags.map((t) => t.tag);
+  const builtinTags = [...DEFAULT_TAGS];
+  const extraCustom = summarizeCustomStickerTags()
+    .tags
+    .map((t) => t.tag)
+    .filter((t) => !DEFAULT_TAGS.includes(t));
+  return { builtinTags, extraCustom };
 }
 
 export function deleteStickerById(idOrMd5) {
   const key = String(idOrMd5 || "").trim().toLowerCase();
   if (!key) return { ok: false, error: "id is required" };
-  const lib = loadLibrary();
-  const idx = lib.items.findIndex((i) => String(i.md5 || "").toLowerCase() === key || String(i.md5 || "").toLowerCase().startsWith(key));
-  if (idx === -1) return { ok: false, error: "sticker not found" };
-  const [victim] = lib.items.splice(idx, 1);
-  saveLibrary(lib);
+  getStickersDir();
+  const victim = withSettingsLock(() => {
+    const lib = loadLibrary();
+    const idx = lib.items.findIndex((i) => matchesStickerKey(i.md5, key));
+    if (idx === -1) return null;
+    const [removed] = lib.items.splice(idx, 1);
+    saveLibrary(lib);
+    return removed;
+  });
+  if (!victim) return { ok: false, error: "sticker not found" };
   try {
     const fp = stickerFilePath(victim);
     if (fs.existsSync(fp)) fs.unlinkSync(fp);
@@ -636,28 +687,31 @@ export function deleteStickerById(idOrMd5) {
 export function updateStickerMeta(idOrMd5, { description, subject, category, tags } = {}) {
   const key = String(idOrMd5 || "").trim().toLowerCase();
   if (!key) return { ok: false, error: "id is required" };
-  const lib = loadLibrary();
-  const item = lib.items.find((i) => String(i.md5 || "").toLowerCase() === key || String(i.md5 || "").toLowerCase().startsWith(key));
-  if (!item) return { ok: false, error: "sticker not found" };
-  if (typeof description === "string") {
-    item.description = description.trim().slice(0, 40);
-    item.name = item.description || item.name;
-  }
-  if (typeof subject === "string") item.subject = subject.trim().slice(0, 24);
-  if (typeof category === "string") item.category = category.trim().slice(0, 12);
-  if (typeof tags === "string") {
-    item.tags = [...new Set(tags.split(/[,，、\s]+/).map((s) => s.trim()).filter(Boolean))].slice(0, 6);
-  } else if (Array.isArray(tags)) {
-    item.tags = [...new Set(tags.map((s) => String(s || "").trim()).filter(Boolean))].slice(0, 6);
-  }
-  item.edited = true;
-  saveLibrary(lib);
-  return { ok: true, sticker: toPublicSticker(item) };
+  getStickersDir();
+  return withSettingsLock(() => {
+    const lib = loadLibrary();
+    const item = lib.items.find((i) => matchesStickerKey(i.md5, key));
+    if (!item) return { ok: false, error: "sticker not found" };
+    if (typeof description === "string") {
+      item.description = description.trim().slice(0, 40);
+      item.name = item.description || item.name;
+    }
+    if (typeof subject === "string") item.subject = subject.trim().slice(0, 24);
+    if (typeof category === "string") item.category = category.trim().slice(0, 12);
+    if (typeof tags === "string") {
+      item.tags = [...new Set(tags.split(/[,，、\s]+/).map((s) => s.trim()).filter(Boolean))].slice(0, 6);
+    } else if (Array.isArray(tags)) {
+      item.tags = [...new Set(tags.map((s) => String(s || "").trim()).filter(Boolean))].slice(0, 6);
+    }
+    item.edited = true;
+    saveLibrary(lib);
+    return { ok: true, sticker: toPublicSticker(item) };
+  });
 }
 
 export async function relabelUnlabeledStickers({ limit = 15, log = () => {} } = {}) {
   const cfg = loadConfig();
-  if (!String(cfg?.stickerLabelBaseUrl || "http://127.0.0.1:3212/v1").trim()) {
+  if (!resolveStickerLabelBaseUrl(cfg)) {
     return { ok: false, error: "未配置本地 DeepSeek 识图地址，无法自动看图打标。" };
   }
   const lib = loadLibrary();
@@ -672,53 +726,83 @@ export async function relabelUnlabeledStickers({ limit = 15, log = () => {} } = 
       if (!mime) continue;
       const label = await recognizeStickerBuffer(buf, mime, t.summary || "", { force: true, log });
       if (!label?.description) continue;
-      const fresh = loadLibrary();
-      const row = fresh.items.find((x) => x.md5 === t.md5);
-      if (!row) continue;
-      row.description = label.description;
-      row.name = row.name || label.description;
-      if (label.subject) row.subject = label.subject;
-      if (label.category) row.category = label.category;
-      if (!Array.isArray(row.tags) || row.tags.length === 0) row.tags = label.tags;
-      saveLibrary(fresh);
-      labeled += 1;
+      const updated = withSettingsLock(() => {
+        const fresh = loadLibrary();
+        const row = fresh.items.find((x) => x.md5 === t.md5);
+        if (!row || row.edited) return false;
+        row.description = label.description;
+        row.name = row.name || label.description;
+        if (label.subject) row.subject = label.subject;
+        if (label.category) row.category = label.category;
+        if (!Array.isArray(row.tags) || row.tags.length === 0) row.tags = label.tags;
+        saveLibrary(fresh);
+        return true;
+      });
+      if (updated) labeled += 1;
     } catch {}
   }
   return { ok: true, checked: targets.length, labeled };
 }
 
-// --- AuraBot-style candidate scoring for prompt injection ---
-export function pickStickerCandidatesForPrompt({ queryText = "", personaName = "", limit = 8 } = {}) {
+// --- Deterministic persona-aware diverse candidate list for prompt injection ---
+export function pickStickerCandidatesForPrompt({ queryText: _queryText = "", personaName = "", limit = 8 } = {}) {
   const lib = loadLibrary();
-  const q = String(queryText || "");
-  const role = String(personaName || "");
+  const role = String(personaName || "").trim();
   const live = lib.items.filter((i) => i.md5 && i.file && fs.existsSync(stickerFilePath(i)) && !(i.tags || []).includes(NEVER_RANDOM_TAG));
   if (!live.length) return [];
 
-  const scoreItem = (it) => {
+  const safeCap = Math.max(1, Math.min(12, Number(limit) || 8));
+  const rankItem = (it) => {
     let s = 0;
-    if (it.subject && role && (it.subject.includes(role) || role.includes(it.subject))) s += 3;
-    if (Array.isArray(it.tags) && it.tags.some((t) => t && q.includes(t))) s += 2;
-    if (it.category && q.includes(it.category)) s += 2;
-    if (it.description && [...it.description].filter((c) => c.trim() && q.includes(c)).length >= 2) s += 1;
-    if (stickerLabel(it.description)) s += 0.5;
+    if (role.length >= 2 && it.subject && (it.subject === role || it.subject.includes(role) || role.includes(it.subject))) {
+      s += 4;
+    }
+    if (stickerLabel(it.description)) s += 1;
     return s;
   };
 
-  return live
-    .slice()
-    .sort((a, b) => scoreItem(b) - scoreItem(a) || (b.at || 0) - (a.at || 0))
-    .slice(0, Math.max(1, Math.min(12, limit)))
-    .map((it) => ({
-      id: String(it.md5).slice(0, 8),
-      desc: it.description || it.name || it.summary || "表情",
-      category: it.category || "",
-      subject: it.subject || "",
-      tags: Array.isArray(it.tags) ? it.tags : [],
-    }));
+  const sorted = live.slice().sort((a, b) =>
+    rankItem(b) - rankItem(a)
+    || (b.at || 0) - (a.at || 0)
+    || String(a.md5).localeCompare(String(b.md5)),
+  );
+
+  const buckets = new Map();
+  for (const it of sorted) {
+    const multiTag = Array.isArray(it.tags) ? it.tags.find((t) => String(t || "").trim().length >= 2) : "";
+    const key = String(it.category || multiTag || it.md5).trim();
+    if (!buckets.has(key)) buckets.set(key, []);
+    buckets.get(key).push(it);
+  }
+
+  const picked = [];
+  const queues = [...buckets.values()];
+  let idx = 0;
+  while (picked.length < safeCap) {
+    let progressed = false;
+    for (const qList of queues) {
+      if (idx < qList.length) {
+        picked.push(qList[idx]);
+        progressed = true;
+        if (picked.length >= safeCap) break;
+      }
+    }
+    if (!progressed) break;
+    idx += 1;
+  }
+
+  return picked.map((it) => ({
+    id: String(it.md5).slice(0, 8),
+    desc: it.description || it.name || it.summary || "表情",
+    category: it.category || "",
+    subject: it.subject || "",
+    tags: Array.isArray(it.tags)
+      ? it.tags.filter((t) => String(t || "").trim().length >= 2)
+      : [],
+  }));
 }
 
-// --- AuraBot matchSticker + usage counter ---
+// --- Exact ID / exact multi-char label matcher (zero single-char overlap) ---
 function scoreStickerMatch(item, query) {
   const q = String(query || "").trim().toLowerCase();
   if (!q) return 0;
@@ -732,11 +816,10 @@ function scoreStickerMatch(item, query) {
 
   let s = 0;
   for (const h of hay) {
-    if (h === q) s = Math.max(s, 10);
-    else if (h.includes(q) || q.includes(h)) s = Math.max(s, 6);
-    else {
-      const common = [...q].filter((c) => h.includes(c)).length;
-      if (common >= 2) s = Math.max(s, (common / Math.max(q.length, 1)) * 4);
+    if (h === q) {
+      s = Math.max(s, 10);
+    } else if (q.length >= 2 && h.split(/[\s,，、/·•\-—_()（）]+/).includes(q)) {
+      s = Math.max(s, 8);
     }
   }
   return s;
@@ -756,21 +839,26 @@ export function pickStickerByTag(rawTag) {
     chosen = live.find((i) => String(i.md5).toLowerCase() === low || String(i.md5).toLowerCase().startsWith(low)) || null;
   }
 
-  // 2. Semantic match via AuraBot's matchSticker
+  // 2. Semantic match via AuraBot's matchSticker (uniform random tie-breaking)
   if (!chosen && q) {
     let bestScore = 0;
+    let bestPool = [];
     for (const it of live) {
       const sc = scoreStickerMatch(it, q);
-      if (sc > bestScore || (sc === bestScore && sc > 0 && Math.random() < 0.5)) {
-        chosen = it;
+      if (sc > bestScore) {
         bestScore = sc;
+        bestPool = [it];
+      } else if (sc === bestScore && sc > 0) {
+        bestPool.push(it);
       }
     }
-    if (bestScore < 1.5) chosen = null;
+    if (bestScore >= 1.5 && bestPool.length > 0) {
+      chosen = bestPool[Math.floor(Math.random() * bestPool.length)];
+    }
   }
 
-  // 3. Fallback random from non-NEVER_RANDOM pool only when no specific unknown ID was requested
-  if (!chosen && !/^[0-9a-f]{6,32}$/i.test(q)) {
+  // 3. Fallback random from non-NEVER_RANDOM pool only when an empty/wildcard tag was requested
+  if (!chosen && !q) {
     const pool = live.filter((i) => !(i.tags || []).includes(NEVER_RANDOM_TAG));
     if (pool.length) {
       chosen = pool[Math.floor(Math.random() * pool.length)];
@@ -778,10 +866,21 @@ export function pickStickerByTag(rawTag) {
   }
 
   if (!chosen) return null;
-  chosen.uses = (Number(chosen.uses) || 0) + 1;
-  chosen.lastUsed = Date.now();
-  try { saveLibrary(lib); } catch {}
-  return toPublicSticker(chosen);
+  const chosenMd5 = chosen.md5;
+  let updatedItem = chosen;
+  try {
+    const persisted = withSettingsLock(() => {
+      const freshLib = loadLibrary();
+      const row = freshLib.items.find((i) => i.md5 === chosenMd5);
+      if (!row) return null;
+      row.uses = (Number(row.uses) || 0) + 1;
+      row.lastUsed = Date.now();
+      saveLibrary(freshLib);
+      return row;
+    });
+    if (persisted) updatedItem = persisted;
+  } catch {}
+  return toPublicSticker(updatedItem);
 }
 
 export function hasExactStickerCodeword(name) {

@@ -1,6 +1,7 @@
 // Markdown-to-plain-text sanitizer for QQ chat messages:
 // Convert Markdown to clean QQ plain text, split long messages safely,
 // and truncate without breaking UTF-16 emoji surrogate pairs.
+import { scanCodeSpans } from "./code-spans.mjs";
 
 export function truncateText(value, max) {
   const s = String(value ?? "");
@@ -26,12 +27,105 @@ export function sanitizeSingleLine(value, max = 200) {
   return truncateText(cleaned, max);
 }
 
+function isAsciiWordChar(ch) {
+  if (!ch) return false;
+  const c = ch.charCodeAt(0);
+  return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
+}
+
+function isLowerAsciiIdent(str) {
+  if (!str) return false;
+  const first = str.charCodeAt(0);
+  if (!(first >= 97 && first <= 122)) return false;
+  for (let i = 1; i < str.length; i += 1) {
+    const c = str.charCodeAt(i);
+    if (!((c >= 97 && c <= 122) || (c >= 48 && c <= 57))) return false;
+  }
+  return true;
+}
+
+function stripDoubleUnderscoreBold(str) {
+  let out = "";
+  let i = 0;
+  while (i < str.length) {
+    if (str[i] === "_" && str[i + 1] === "_") {
+      const prev = i > 0 ? str[i - 1] : "";
+      if (!isAsciiWordChar(prev)) {
+        const close = str.indexOf("__", i + 2);
+        if (close > i + 2) {
+          const inner = str.slice(i + 2, close);
+          const next = close + 2 < str.length ? str[close + 2] : "";
+          const validBoundary = !isAsciiWordChar(next);
+          const validInner = !inner.includes("\n")
+            && !inner.includes("_")
+            && inner[0] !== " "
+            && inner[inner.length - 1] !== " "
+            && !isLowerAsciiIdent(inner);
+          if (validBoundary && validInner) {
+            out += inner;
+            i = close + 2;
+            continue;
+          }
+        }
+      }
+    }
+    out += str[i];
+    i += 1;
+  }
+  return out;
+}
+
+function extractCodeSpanBody(str, span) {
+  const raw = str.slice(span.start, span.end);
+  if (span.kind === "fenced") {
+    const firstNl = raw.indexOf("\n");
+    if (firstNl === -1) return "";
+    let body = raw.slice(firstNl + 1);
+    if (span.closed) {
+      let endPos = body.length;
+      if (endPos > 0 && body[endPos - 1] === "\n") endPos -= 1;
+      if (endPos > 0 && body[endPos - 1] === "\r") endPos -= 1;
+      const lastNl = body.lastIndexOf("\n", endPos - 1);
+      body = lastNl === -1 ? "" : body.slice(0, lastNl);
+    }
+    while (body.endsWith("\n") || body.endsWith("\r")) {
+      body = body.slice(0, -1);
+    }
+    return body;
+  }
+  let ticks = 0;
+  while (ticks < raw.length && raw[ticks] === "`") ticks += 1;
+  return raw.slice(ticks, raw.length - ticks);
+}
+
 export function mdToPlain(md) {
-  let s = String(md ?? "");
-  // Fenced code blocks -> keep body without fences
-  s = s.replace(/```[a-zA-Z0-9_+-]*\n?([\s\S]*?)```/g, (_, body) => body.replace(/\n+$/, ""));
-  // Inline code
-  s = s.replace(/`([^`\n]+)`/g, "$1");
+  const normalized = String(md ?? "").replaceAll("\r\n", "\n").replaceAll("\r", "\n");
+  const codeSlots = [];
+  let tokenPrefix = "\uE000HEPCATCODE";
+  while (normalized.includes(tokenPrefix)) tokenPrefix += "X";
+  const stashCode = (code) => {
+    const idx = codeSlots.length;
+    codeSlots.push(code);
+    return `${tokenPrefix}${idx}\uE001`;
+  };
+
+  // Protect fenced code blocks (with full info-string stripping) & inline code spans deterministically
+  const spans = scanCodeSpans(normalized);
+  let s;
+  if (spans.length === 0) {
+    s = normalized;
+  } else {
+    const pieces = [];
+    let cursor = 0;
+    for (const span of spans) {
+      if (span.start > cursor) pieces.push(normalized.slice(cursor, span.start));
+      pieces.push(stashCode(extractCodeSpanBody(normalized, span)));
+      cursor = span.end;
+    }
+    if (cursor < normalized.length) pieces.push(normalized.slice(cursor));
+    s = pieces.join("");
+  }
+
   // Images & links (bounded to prevent ReDoS)
   s = s.replace(/!\[([^\]\n]{0,500})\]\(([^)\s]{1,2000})\)/g, (_, alt, url) => alt || url);
   s = s.replace(/\[([^\]\n]{0,500})\]\(([^)\s]{1,2000})\)/g, "$1 ($2)");
@@ -40,7 +134,7 @@ export function mdToPlain(md) {
   s = s.replace(/\*\*([^*]+)\*\*/g, "$1");
   s = s.replace(/\*(?!\s)([^*\n]*?[^\s*])\*/g, "$1");
   s = s.replace(/~~([^~]+)~~/g, "$1");
-  s = s.replace(/__([^_]+)__/g, "$1");
+  s = stripDoubleUnderscoreBold(s);
   // Headings & blockquotes
   s = s.replace(/^#{1,6}\s+/gm, "");
   s = s.replace(/^>\s?/gm, "");
@@ -55,6 +149,11 @@ export function mdToPlain(md) {
   s = s.replace(/^\s*\|/gm, "").replace(/\|\s*$/gm, "");
   // Collapse extra blank lines
   s = s.replace(/\n{3,}/g, "\n\n");
+  // Restore protected code text verbatim (function replacer keeps $&/$1 literal)
+  if (codeSlots.length > 0) {
+    const restoreRe = new RegExp(`${tokenPrefix}(\\d+)\uE001`, "g");
+    s = s.replace(restoreRe, (_, idx) => codeSlots[Number(idx)] ?? "");
+  }
   return s.trim();
 }
 

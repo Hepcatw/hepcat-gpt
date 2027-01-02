@@ -100,6 +100,7 @@ export async function inspectSnowLuma(cfg = {}) {
     try {
       const res = await fetch(webuiUrl, { method: "GET", signal: controller.signal });
       webuiAlive = res.status < 500;
+      await res.body?.cancel?.().catch(() => {});
     } finally {
       clearTimeout(timer);
     }
@@ -157,7 +158,7 @@ export function autoConfigureSnowLuma(cfg = {}, options = {}) {
   }
 
   const targetQQ = String(options.botQQ || "").trim();
-  const targetPath = targetQQ && /^\d{5,12}$/.test(targetQQ)
+  const targetPath = targetQQ && /^\d{5,15}$/.test(targetQQ)
     ? path.join(paths.configDir, `onebot_${targetQQ}.json`)
     : paths.onebotJsonPath;
 

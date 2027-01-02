@@ -31,16 +31,22 @@ export function normalizeTaskText(text) {
     .toLowerCase();
 }
 
-export function computeTaskFingerprint(text, { hasMedia = false, isPoke = false, items = [], quotedText = "" } = {}) {
+export function computeTaskFingerprint(text, { hasMedia = false, isPoke = false, items = [], quotedText = "", work = false } = {}) {
   if (hasMedia || isPoke) return "";
-  const norm = normalizeTaskText(text);
+  // Work commands can refer to case-sensitive paths, quoted spaces and
+  // indented code. Do not normalize their contents like casual chat.
+  const norm = work ? String(text ?? "") : normalizeTaskText(text);
   // Short conversational turns ("好", "继续", "下一步", "重试") must never be deduplicated.
   if (norm.length < DEDUP_MIN_CHARS) return "";
   // The current message ID changes on retry. Only include the targets it
   // references, plus their text if available, in the task identity.
   const refs = items.map(item => [String(item.replyToId || ""), (item.forwardIds || []).map(String)]);
-  const input = quotedText || refs.some(([id, forwards]) => id || forwards.length)
-    ? JSON.stringify([norm, refs, quotedText]) : norm;
+  // Preserve the boundaries of messages in a work batch. Message IDs
+  // themselves change on resubmission and are intentionally not included.
+  const input = work
+    ? JSON.stringify([norm, refs, quotedText, items.map(item => String(item.text ?? ""))])
+    : quotedText || refs.some(([id, forwards]) => id || forwards.length)
+      ? JSON.stringify([norm, refs, quotedText]) : norm;
   return crypto.createHash("sha256").update(input).digest("hex").slice(0, 16);
 }
 

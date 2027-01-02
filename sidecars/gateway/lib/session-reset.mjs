@@ -11,7 +11,7 @@ const ordinary = /^(?:group|private):\d{5,15}$/;
 // Keep only row IDs from successful turns in this process. A cold replay may
 // contain past sessions, so the first inbound batch defines the lower bound.
 export function rememberLiveTurn(sessions, key, id, {
-  cfg, client, model, revision, batchItems, seenLogIds, eligible,
+  cfg, client, model, revision, batchItems, evidenceLogIds, eligible,
 }) {
   const prior = sessions.get(key);
   if (prior?.timer) clearTimeout(prior.timer);
@@ -27,8 +27,9 @@ export function rememberLiveTurn(sessions, key, id, {
   if (!ids.length) return null;
   live.firstLogId ||= Math.min(...ids);
   const last = Math.max(...ids);
-  for (const lid of seenLogIds || []) if (lid >= live.firstLogId && lid <= last) live.evidenceIds.add(lid);
-  for (const lid of ids) live.evidenceIds.add(lid);
+  // The batch sets bounds only. Seen IDs can include partial text, stale
+  // rows and intentionally omitted material, none of which is complete evidence.
+  for (const lid of evidenceLogIds || []) if (lid >= live.firstLogId && lid <= last) live.evidenceIds.add(lid);
   // Same bound as the rotation ledger scan.
   while (live.evidenceIds.size > 1000) live.evidenceIds.delete(live.evidenceIds.values().next().value);
   return live;
@@ -36,7 +37,7 @@ export function rememberLiveTurn(sessions, key, id, {
 
 export function createSessionReset({
   liveChatSessions, activeChatRuns, getChatGen, enqueueChat, abortChatInFlight,
-  cancelActiveChatTurn, cleanupOldConversation, validateLive, openai, log,
+  cancelActiveChatTurn, cleanupOldConversation, revokeSessionLease = null, validateLive, openai, log,
 }) {
   const pending = new Map();
 
@@ -86,7 +87,14 @@ export function createSessionReset({
             || end.lastActiveAt !== existing?.lastActiveAt))) return {changed:true};
       const deleted = deleteChatSession(chatKey,point);
       if (liveChatSessions.get(chatKey) === live) liveChatSessions.delete(chatKey);
-      if (end?.conversationId && deleted) cleanupOldConversation(id).catch(()=>{});
+      if (id) {
+        revokeSessionLease?.({ chatKey, sessionId: id });
+      } else {
+        revokeSessionLease?.({ chatKey });
+      }
+      if (id && ((end?.conversationId && deleted) || (joining && !end))) {
+        cleanupOldConversation(id).catch(()=>{});
+      }
       return {hadSession:!!id, result, joined:!!joining};
     }
 

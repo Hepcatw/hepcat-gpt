@@ -1,45 +1,48 @@
-// Recent context dedup, quote/forward/media extraction, and bridge prompt builder.
-import { MAX_INLINE_AUDIO_BYTES, MAX_INLINE_VIDEO_BYTES } from "../../../shared/acp-client.mjs";
+// Recent context dedup, quote/forward/media extraction, and V5 on-demand bridge prompt builder.
+import { MAX_INLINE_AUDIO_BYTES, MAX_INLINE_VIDEO_BYTES, downloadInboundAudios, downloadInboundImages, downloadInboundVideos } from "../../../shared/media.mjs";
 import { isOpenAiBackend, loadConfig, matchesBotWakeName, resolveOneBotConnection } from "../../../shared/config.mjs";
+import { formatShanghaiNowLine, shanghaiParts } from "../../../shared/shanghai-time.mjs";
+import { buildLayer2Revision, selectLayer2Cue } from "../../../shared/memory-layer2-cues.mjs";
+import { groupOpeningInstructions } from "../../../shared/workspace.mjs";
 import { truncateText as safeTruncate } from "../../../shared/md-to-plain.mjs";
-import { downloadInboundAudios, downloadInboundImages, downloadInboundVideos } from "../../../shared/media.mjs";
+import { readMimicStyleDelta } from "../../../shared/mimic.mjs";
 import { pickStickerCandidatesForPrompt, preserveReplyStickers } from "../../../shared/stickers.mjs";
-import { conflictsWithEpisodes, getConversationContext, recentReplayRows } from "../../../shared/conversation-context.mjs";
+import { getConversationContext, recentReplayRows } from "../../../shared/conversation-context.mjs";
 import { memoryScopeAllowed } from "../../../shared/memory-access.mjs";
 import { quoteAuthorRows } from "./affinity-evidence.mjs";
-import { roomFactIdentity, prepareGroupWiki, renderGroupWiki, allowGroupMemory, allowGroupRelation } from "../../../shared/group-wiki.mjs";
 import {
   getPromptImpression,
+  getActiveBotId,
   getDb,
   getNoMemoryUserSet,
-  getChatRevision,
-  getRecentGroupLogsForCrossSession,
-  getPromptProfile,
-  isSelfMemoryCandidate,
-  listRecentBotGroupReplies,
-  listRelations,
-  searchMemoriesHybrid,
+  getRecentChatLog,
 } from "../../../shared/memory.mjs";
-import {
-  buildCrossSessionBackdrop,
-  selectCrossGroupReplies,
-  showBirthday,
-  stripLeadingMemoryTs, memoryPreview,
-  singleRecallTerm,
-} from "../../../shared/memory-v2-helpers.mjs";
 import {
   extractEventTextAndMentions,
   getForwardMsg,
   getMsg,
 } from "../../../shared/onebot.mjs";
-import { checkInboundSafety, isBlockedUser } from "../../../shared/safety-guard.mjs";
+import { checkInboundSafety, getBlockedUserEntry, isBlockedUser } from "../../../shared/safety-guard.mjs";
+
+function normalizePokeBaseText(raw) {
+  const s = String(raw || "").trim();
+  if (!s.startsWith("[") || !s.endsWith("]")) return s;
+  const xPos = s.lastIndexOf(" x");
+  if (xPos <= 0) return s;
+  const numPart = s.slice(xPos + 2, -1);
+  if (!numPart) return s;
+  for (let i = 0; i < numPart.length; i += 1) {
+    const ch = numPart[i];
+    if (ch < "0" || ch > "9") return s;
+  }
+  return `${s.slice(0, xPos)}]`;
+}
 
 export function createContextPromptBuilder(ctx) {
-  const groupAnchors = new Map();
   const {
     getSelfId,
-    isAcpBackend,
     resolveContextBudgets,
+    isValidNameMention = null,
     convSeenLogIds,
     convSeenMemIds,
     convSeenProfiles,
@@ -95,15 +98,14 @@ export function createContextPromptBuilder(ctx) {
     const n = Number(ts);
     if (!Number.isFinite(n) || n <= 0) return "";
     const ms = n < 1e12 ? n * 1000 : n;
-    const d = new Date(ms);
-    const now = new Date(nowMs);
-    const pad = (v) => String(v).padStart(2, "0");
-    const hhmm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
-    const sameDay = d.getFullYear() === now.getFullYear()
-      && d.getMonth() === now.getMonth()
-      && d.getDate() === now.getDate();
+    const dParts = shanghaiParts(new Date(ms));
+    const nowParts = shanghaiParts(new Date(nowMs));
+    const hhmm = `${dParts.hour}:${dParts.minute}`;
+    const sameDay = dParts.year === nowParts.year
+      && dParts.month === nowParts.month
+      && dParts.day === nowParts.day;
     if (sameDay) return `[${hhmm}] `;
-    return `[${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hhmm}] `;
+    return `[${dParts.month}-${dParts.day} ${hhmm}] `;
   }
 
   function collectRecentContextLines(chatKey, items, convId, ownerQQ = "", maxHistory = MAX_RECENT_CONTEXT_LINES, { includeMsgIdsTail = 0 } = {}) {
@@ -115,7 +117,17 @@ export function createContextPromptBuilder(ctx) {
       if (!recent || recent.length === 0) return { lines: [], logIds: [] };
 
       const batchMsgIds = new Set(items.map((it) => String(it.messageId || "")).filter(Boolean));
-      const batchSigs = new Set(items.map((it) => `${it.senderId}::${String(it.text || "").trim()}`));
+      const batchSigs = new Set();
+      for (const it of items) {
+        const rawT = String(it.text || "").trim();
+        if (rawT) {
+          batchSigs.add(`${it.senderId}::${rawT}`);
+          const baseT = normalizePokeBaseText(rawT);
+          if (baseT !== rawT) batchSigs.add(`${it.senderId}::${baseT}`);
+        }
+        const explicitBase = String(it.basePokeText || "").trim();
+        if (explicitBase) batchSigs.add(`${it.senderId}::${explicitBase}`);
+      }
       const seen = convId ? getSeenSet(convId) : null;
 
       // Exclude rows belonging to the current batch (walk backwards from tail)
@@ -124,9 +136,11 @@ export function createContextPromptBuilder(ctx) {
       for (let i = recent.length - 1; i >= 0; i--) {
         const r = recent[i];
         const mid = String(r.message_id || "");
-        const sig = `${r.sender_id}::${String(r.text || "").trim()}`;
+        const rowText = String(r.text || "").trim();
+        const sig = `${r.sender_id}::${rowText}`;
+        const baseSig = `${r.sender_id}::${normalizePokeBaseText(rowText)}`;
         const isCurrentBatch = (mid && batchMsgIds.has(mid))
-          || (preceding.length === 0 && batchSigs.has(sig));
+          || (preceding.length === 0 && (batchSigs.has(sig) || batchSigs.has(baseSig)));
         if (isCurrentBatch) {
           currentBatchLogIds.push(r.id);
           continue;
@@ -152,18 +166,21 @@ export function createContextPromptBuilder(ctx) {
       const unseen = lastTen.filter((r) => !seen || !seen.has(r.id));
       const nowMs = Date.now();
       const tailStartIdx = includeMsgIdsTail > 0 ? Math.max(0, unseen.length - includeMsgIdsTail) : unseen.length;
+      const evidenceLogIds = [];
       const lines = unseen.map((r, idx) => {
         const sid = String(r.sender_id || "");
         const isBot = Boolean(r.is_bot) || sid === "bot" || (getSelfId() && sid === String(getSelfId()));
         const isBoss = ownerQQ && sid === String(ownerQQ);
-        const roleTag = isBot ? "[我] " : (isBoss ? "[主人] " : "");
+        const roleTag = isBot ? "[我] " : (isBoss ? "[老大] " : "");
         const timeTag = formatRecentTimestamp(r.created_at, nowMs);
         const mid = !isBot && idx >= tailStartIdx && r.message_id ? `[msg=${r.message_id}] ` : "";
-        return `  · ${timeTag}${mid}${roleTag}${r.sender_name || r.sender_id}: ${safeTruncate(r._cleanText, 120)}`;
+        const preview = safeTruncate(r._cleanText, 120);
+        if (!isBot && preview === r._cleanText) evidenceLogIds.push(r.id);
+        return `  · ${timeTag}${mid}${roleTag}${r.sender_name || r.sender_id}: ${preview}`;
       });
 
       const allTrackedIds = [...unseen.map((r) => r.id), ...currentBatchLogIds];
-      return { lines, logIds: allTrackedIds };
+      return { lines, logIds: allTrackedIds, evidenceLogIds };
     } catch {
       return { lines: [], logIds: [] };
     }
@@ -185,9 +202,6 @@ export function createContextPromptBuilder(ctx) {
       for (let i = 0; i < rawNodes.length && lines.length < maxNodes; i++) {
         const node = rawNodes[i];
         const nd = node?.data && typeof node.data === "object" ? node.data : node;
-        // Forwarded nodes are individually untrusted. Drop both their text and
-        // their attachments before collecting any URLs. Never penalize a sender
-        // on the basis of a possibly forged forward.
         const senderIds = [nd?.sender?.user_id, nd?.sender?.uin, nd?.user_id, nd?.uin,
           node?.sender?.user_id, node?.user_id, node?.uin].filter(Boolean).map(id => String(id).trim());
         if (senderIds.some(id => isBlockedUser(id) || excluded.has(id))) continue;
@@ -200,12 +214,11 @@ export function createContextPromptBuilder(ctx) {
         const parsed = extractEventTextAndMentions(fakeEvt, getSelfId());
         const lineText = String(parsed.text || "").replace(/\s+/g, " ").trim();
         if (checkInboundSafety(lineText).blocked) continue;
-        // Extra safeguard: never expand our own DeepSeek safety audit alerts
         if (i === 0 && /^⚠️\s*DeepSeek\s*外审拦截/.test(lineText)) return { lines: [], images: [], videos: [], audios: [] };
         if (images.length < maxImages && Array.isArray(parsed.images)) {
           for (const img of parsed.images) {
             if (images.length >= maxImages) break;
-            images.push(img);
+            images.push({ ...img, _nodeAuthorUids: senderIds });
           }
         }
         if (videos.length < maxVideos && Array.isArray(parsed.videos)) {
@@ -232,9 +245,6 @@ export function createContextPromptBuilder(ctx) {
     }
   }
 
-  // get_msg is keyed by message ID, not by room. An authenticated connection
-  // may omit self_id. Missing room/sender evidence needs a unique visible row
-  // from exactly this conversation and account, never another chat or :work.
   function verifiedQuoteSender(quoted, requested, chatKey, cfg, isGroup) {
     const live = String(getSelfId() || "");
     const bot = String(cfg.botQQ || live);
@@ -268,25 +278,52 @@ export function createContextPromptBuilder(ctx) {
     return recorded || (type && (uid === peer || target === peer)) ? uid : "";
   }
 
-  async function resolveExtraContext(items, cfg, { isGroup = false, isOwnerPrivate = false, chatKey = "", isCurrent = () => true } = {}) {
-    const empty = () => ({extraContext:"", quotedText:"", imagePaths:[], videoPaths:[], audioPaths:[]});
+  async function resolveExtraContext(items, cfg, { isGroup = false, isOwnerPrivate = false, chatKey = "", isCurrent = () => true, recallRequest = null } = {}) {
+    const empty = () => ({ extraContext: "", recallExtraContext: "", rawRecallExtraContext: "", quotedText: "", imagePaths: [], imageMeta: [], hasInboundImages: false, videoPaths: [], audioPaths: [] });
     const blocks = [];
+    const recallBlocks = [];
+    const rawRecallParts = [];
     const conn = resolveOneBotConnection(cfg);
     const allImages = [];
     const allVideos = [];
     const allAudios = [];
     const quotedLines = [];
     const forwardLines = [];
-    const seenReplyIds = new Set();
+    const recallQuotedLines = [];
+    const recallForwardLines = [];
+    const fetchedReplies = new Map();
+    const quotedTextSeen = new Set();
+    const quotedRecallSeen = new Set();
+    const quotedMediaSeen = new Set();
     const seenForwardIds = new Set();
+    const seenRecallForwardIds = new Set();
+    const botIds = new Set([getSelfId(), cfg?.botQQ].map((v) => String(v || "").trim()).filter(Boolean));
+    const isolatedRequestSet = isGroup && recallRequest?.mode === "isolated"
+      && Array.isArray(recallRequest.requestItems) && recallRequest.requestItems.length
+      ? new Set(recallRequest.requestItems)
+      : null;
 
     for (const it of items) {
-      const isNamedSelf = matchesBotWakeName(it.text, cfg);
-      const allowRichForItem = !isGroup || Boolean(it.mentionedSelf) || Boolean(it.repliedToBot) || isNamedSelf
+      const isRecallSource = !isolatedRequestSet || isolatedRequestSet.has(it);
+      const isNamedSelf = isGroup
+        ? (typeof isValidNameMention === "function"
+          ? isValidNameMention(chatKey.startsWith("group:") ? chatKey.slice(6) : "", [it], cfg)
+          : matchesBotWakeName(it.text, cfg))
+        : matchesBotWakeName(it.text, cfg);
+      const explicitlySummoned = !isGroup || Boolean(it.mentionedSelf) || Boolean(it.repliedToBot) || isNamedSelf;
+      const allowRichForItem = explicitlySummoned
         || (cfg.requireMentionInGroup === false && it.directGroupReply === true);
       if (allowRichForItem) {
         for (const img of it.images || []) {
-          allImages.push(img);
+          allImages.push({
+            ...img,
+            _sourceMeta: {
+              msgIds: [it.messageId].filter(Boolean).map(String),
+              authorUids: [it.senderId].filter(Boolean).map(String),
+              quoterUid: String(it.senderId || "").trim(),
+              manualBlockedAllowed: false,
+            },
+          });
         }
         for (const vid of it.videos || []) {
           allVideos.push(vid);
@@ -294,27 +331,53 @@ export function createContextPromptBuilder(ctx) {
         for (const aud of it.audios || []) {
           allAudios.push(aud);
         }
-        // Expand forward messages sent by others (never expand bot's own forwards)
-        const isFromBot = getSelfId() && String(it.senderId || "") === String(getSelfId());
+        const isFromBot = botIds.has(String(it.senderId || "").trim());
         if (!isFromBot) {
           for (const fid of (it.forwardIds || []).slice(0, 1)) {
             if (!fid || seenForwardIds.has(fid)) continue;
             seenForwardIds.add(fid);
             if (!isCurrent()) return empty();
             const fw = await extractForwardLines(conn, fid);
-            if (fw.lines.length > 0) forwardLines.push(...fw.lines);
-            if (fw.images.length > 0) allImages.push(...fw.images);
+            if (fw.lines.length > 0) {
+              forwardLines.push(...fw.lines);
+              if (isRecallSource && !seenRecallForwardIds.has(fid)) {
+                seenRecallForwardIds.add(fid);
+                recallForwardLines.push(...fw.lines);
+                rawRecallParts.push(...fw.lines);
+              }
+            }
+            if (fw.images.length > 0) {
+              for (const fImg of fw.images) {
+                allImages.push({
+                  ...fImg,
+                  _sourceMeta: {
+                    msgIds: [it.messageId].filter(Boolean).map(String),
+                    authorUids: [...new Set([it.senderId, ...(fImg._nodeAuthorUids || [])].filter(Boolean).map(String))],
+                    quoterUid: String(it.senderId || "").trim(),
+                    manualBlockedAllowed: false,
+                  },
+                });
+              }
+            }
             if (fw.videos.length > 0) allVideos.push(...fw.videos);
             if (fw.audios.length > 0) allAudios.push(...fw.audios);
           }
         }
       }
-      if (it.replyToId && !seenReplyIds.has(it.replyToId)) {
-        seenReplyIds.add(it.replyToId);
+      const needQuoteText = Boolean(it.replyToId) && !quotedTextSeen.has(it.replyToId);
+      const needQuoteRecall = Boolean(it.replyToId) && isRecallSource && !quotedRecallSeen.has(it.replyToId);
+      const needQuoteMedia = Boolean(it.replyToId) && !quotedMediaSeen.has(it.replyToId);
+      if (needQuoteText || needQuoteRecall || needQuoteMedia) {
         try {
-          if (!isCurrent()) return empty();
-          const quoted = await getMsg(conn, it.replyToId);
-          if (!isCurrent()) return empty();
+          let quoted;
+          if (fetchedReplies.has(it.replyToId)) {
+            quoted = fetchedReplies.get(it.replyToId);
+          } else {
+            if (!isCurrent()) return empty();
+            quoted = await getMsg(conn, it.replyToId);
+            if (!isCurrent()) return empty();
+            fetchedReplies.set(it.replyToId, quoted || null);
+          }
           if (quoted) {
             const qUid = verifiedQuoteSender(quoted, it.replyToId, chatKey, cfg, isGroup);
             if (!qUid) continue;
@@ -324,19 +387,38 @@ export function createContextPromptBuilder(ctx) {
               ? rawQText
               : rawQText.replace(/\[(?:图片|视频|语音)(?::[^\]]*)?\]/g, "").replace(/\s+/g, " ").trim();
             const isAuditAlertQuoted = /^⚠️\s*DeepSeek\s*外审拦截/.test(qText);
-            // Text, media and forwarded nodes share the same sender policy.
-            const unsafeQuoted = isAuditAlertQuoted
-              || isBlockedUser(qUid) || getNoMemoryUserSet().has(qUid)
-              || (qText && checkInboundSafety(qText).blocked);
+            const textUnsafe = isAuditAlertQuoted
+              || Boolean(rawQText && checkInboundSafety(rawQText).blocked);
+            const senderBlocked = isBlockedUser(qUid, { fresh: true });
+            const senderNoMem = getNoMemoryUserSet().has(qUid);
+            const unsafeQuoted = textUnsafe || senderBlocked || senderNoMem;
+            const isBotQuoted = botIds.has(String(qUid || "").trim());
             if (!unsafeQuoted) {
-              if (qText) {
+              if (qText && !quotedTextSeen.has(it.replyToId)) {
+                quotedTextSeen.add(it.replyToId);
                 const qName = String(quoted.sender?.card || quoted.sender?.nickname || qUid || "未知");
                 const qWho = qUid ? `${qName}(${qUid})` : qName;
                 quotedLines.push(`- [msg=${it.replyToId}] ${qWho}: ${safeTruncate(qText, 300)}`);
               }
-              if (allowRichForItem) {
+              if (qText && isRecallSource && !isBotQuoted && !quotedRecallSeen.has(it.replyToId)) {
+                quotedRecallSeen.add(it.replyToId);
+                const qName = String(quoted.sender?.card || quoted.sender?.nickname || qUid || "未知");
+                const qWho = qUid ? `${qName}(${qUid})` : qName;
+                recallQuotedLines.push(`- [msg=${it.replyToId}] ${qWho}: ${safeTruncate(qText, 300)}`);
+                rawRecallParts.push(rawQText);
+              }
+              if (allowRichForItem && !quotedMediaSeen.has(it.replyToId)) {
+                quotedMediaSeen.add(it.replyToId);
                 for (const qImg of parsedQuoted.images || []) {
-                  allImages.push(qImg);
+                  allImages.push({
+                    ...qImg,
+                    _sourceMeta: {
+                      msgIds: [it.replyToId, it.messageId].filter(Boolean).map(String),
+                      authorUids: [qUid].filter(Boolean).map(String),
+                      quoterUid: String(it.senderId || "").trim(),
+                      manualBlockedAllowed: false,
+                    },
+                  });
                 }
                 for (const qVid of parsedQuoted.videos || []) {
                   allVideos.push(qVid);
@@ -344,18 +426,31 @@ export function createContextPromptBuilder(ctx) {
                 for (const qAud of parsedQuoted.audios || []) {
                   allAudios.push(qAud);
                 }
-                // Only expand quoted forward if it was NOT sent by the bot itself or a manually blocked user
-                const isBotQuoted = Boolean(getSelfId() && qUid && qUid === String(getSelfId()));
                 if (!isBotQuoted) {
                   for (const fid of (parsedQuoted.forwardIds || []).slice(0, 1)) {
                     if (!fid || seenForwardIds.has(fid)) continue;
                     seenForwardIds.add(fid);
                     if (!isCurrent()) return empty();
                     const fw = await extractForwardLines(conn, fid);
-                    if (fw.lines.length > 0) forwardLines.push(...fw.lines);
+                    if (fw.lines.length > 0) {
+                      forwardLines.push(...fw.lines);
+                      if (isRecallSource && !seenRecallForwardIds.has(fid)) {
+                        seenRecallForwardIds.add(fid);
+                        recallForwardLines.push(...fw.lines);
+                        rawRecallParts.push(...fw.lines);
+                      }
+                    }
                     for (const fImg of fw.images) {
                       if (allImages.length >= 3) break;
-                      allImages.push(fImg);
+                      allImages.push({
+                        ...fImg,
+                        _sourceMeta: {
+                          msgIds: [it.replyToId, it.messageId].filter(Boolean).map(String),
+                          authorUids: [...new Set([qUid, ...(fImg._nodeAuthorUids || [])].filter(Boolean).map(String))],
+                          quoterUid: String(it.senderId || "").trim(),
+                          manualBlockedAllowed: false,
+                        },
+                      });
                     }
                     for (const fVid of fw.videos) {
                       if (allVideos.length >= 1) break;
@@ -365,6 +460,44 @@ export function createContextPromptBuilder(ctx) {
                       if (allAudios.length >= 2) break;
                       allAudios.push(fAud);
                     }
+                  }
+                }
+              }
+            } else if (!textUnsafe && explicitlySummoned && senderBlocked && !quotedMediaSeen.has(it.replyToId)) {
+              const ownerStr = String(cfg.ownerQQ || "").trim();
+              const quoterId = String(it.senderId || "").trim();
+              const quoterAllowed = Boolean(quoterId) && (
+                (ownerStr && quoterId === ownerStr)
+                || !isBlockedUser(quoterId, { fresh: true })
+              );
+              if (quoterAllowed) {
+                let manualOnly = false;
+                let explicitOptOut = true;
+                try {
+                  const entry = getBlockedUserEntry(qUid, { fresh: true });
+                  manualOnly = Boolean(entry && entry.category === "manual");
+                  explicitOptOut = Boolean(
+                    getDb().prepare("SELECT 1 FROM no_memory_users WHERE user_id = ? LIMIT 1").get(String(qUid)),
+                  );
+                } catch {
+                  manualOnly = false;
+                  explicitOptOut = true;
+                }
+                if (manualOnly && !explicitOptOut) {
+                  quotedMediaSeen.add(it.replyToId);
+                  for (const qImg of parsedQuoted.images || []) {
+                    allImages.push({
+                      ...qImg,
+                      _sourceMeta: {
+                        msgIds: [it.replyToId, it.messageId].filter(Boolean).map(String),
+                        authorUids: [qUid].filter(Boolean).map(String),
+                        quoterUid: String(it.senderId || "").trim(),
+                        manualBlockedAllowed: true,
+                      },
+                    });
+                  }
+                  for (const qVid of parsedQuoted.videos || []) {
+                    allVideos.push(qVid);
                   }
                 }
               }
@@ -379,19 +512,28 @@ export function createContextPromptBuilder(ctx) {
     if (forwardLines.length > 0) {
       blocks.push(`[FORWARD_MSG 合并转发内容]\n${forwardLines.join("\n")}`);
     }
+    if (recallQuotedLines.length > 0) {
+      recallBlocks.push(`[QUOTED 被引用的原消息]\n${recallQuotedLines.join("\n")}`);
+    }
+    if (recallForwardLines.length > 0) {
+      recallBlocks.push(`[FORWARD_MSG 合并转发内容]\n${recallForwardLines.join("\n")}`);
+    }
     let imagePaths = [];
+    let imageMeta = [];
     if (allImages.length > 0) {
       if (!isCurrent()) return empty();
       try {
-        const downloaded = await downloadInboundImages(allImages, conn, 3);
+        const downloaded = await downloadInboundImages(allImages, conn, 6);
         if (downloaded.length > 0) {
           imagePaths = downloaded.map((d) => d.path).filter(Boolean);
+          imageMeta = downloaded
+            .filter((d) => d?.path)
+            .map((d) => ({ path: d.path, ...(d.sourceMeta || {}) }));
         }
       } catch {}
     }
     let videoPaths = [];
-    // Videos intentionally disabled for Hepcat GPT (zero download / zero video tokens)
-    if (false && allVideos.length > 0) {
+    if (allVideos.length > 0) {
       if (!isCurrent()) return empty();
       const maxDownloadBytes = isOwnerPrivate ? 30 * 1024 * 1024 : MAX_INLINE_VIDEO_BYTES;
       const maxInlineBytes = MAX_INLINE_VIDEO_BYTES;
@@ -399,7 +541,6 @@ export function createContextPromptBuilder(ctx) {
       try {
         const downloadedVideos = await downloadInboundVideos(allVideos, conn, { maxCount: 1, maxBytes: maxDownloadBytes });
         if (downloadedVideos.length > 0) {
-          const useAcp = isAcpBackend(cfg);
           const inlineMeta = [];
           const fallbackLines = [];
           let skippedTooLong = false;
@@ -412,7 +553,7 @@ export function createContextPromptBuilder(ctx) {
               skippedTooLong = true;
               continue;
             }
-            if (useAcp && v.path && v.sizeBytes > 0 && v.sizeBytes <= maxInlineBytes) {
+            if (v.path && v.sizeBytes > 0 && v.sizeBytes <= maxInlineBytes) {
               videoPaths.push(v.path);
               inlineMeta.push(meta || v.fileName || "video");
             } else if (isOwnerPrivate && v.path) {
@@ -441,7 +582,6 @@ export function createContextPromptBuilder(ctx) {
       try {
         const downloadedAudios = await downloadInboundAudios(allAudios, conn, { maxCount: 2, maxBytes: maxDownloadBytes });
         if (downloadedAudios.length > 0) {
-          const useAcp = isAcpBackend(cfg);
           const inlineMeta = [];
           const fallbackLines = [];
           let skippedTooLong = false;
@@ -454,7 +594,7 @@ export function createContextPromptBuilder(ctx) {
               skippedTooLong = true;
               continue;
             }
-            if (useAcp && a.path && a.sizeBytes > 0 && a.sizeBytes <= maxInlineBytes) {
+            if (a.path && a.sizeBytes > 0 && a.sizeBytes <= maxInlineBytes) {
               audioPaths.push(a.path);
               inlineMeta.push(meta || "voice");
             } else if (isOwnerPrivate && a.path) {
@@ -474,8 +614,12 @@ export function createContextPromptBuilder(ctx) {
     }
     return {
       extraContext: blocks.join("\n"),
+      recallExtraContext: recallBlocks.join("\n"),
+      rawRecallExtraContext: rawRecallParts.join("\n"),
       quotedText: [...quotedLines, ...forwardLines].join("\n"),
       imagePaths,
+      imageMeta,
+      hasInboundImages: allImages.length > 0,
       videoPaths,
       audioPaths,
     };
@@ -495,7 +639,7 @@ export function createContextPromptBuilder(ctx) {
     return /^[\s\p{P}\p{S}]+$/u.test(stripped);
   }
 
-  function conversation(chatKey, items, cfg, blockedMemory, ownerQQ, mode, episodeTargets=[]) {
+  function conversation(chatKey, items, cfg, blockedMemory, ownerQQ, mode) {
     const senders = new Map();
     const allowed = row => {
       const id = String(row.sender_id);
@@ -504,26 +648,21 @@ export function createContextPromptBuilder(ctx) {
       }
       return senders.get(id) && !checkInboundSafety(row.text).blocked;
     };
-    return getConversationContext(getDb(), { chatKey, items, cfg, selfId: getSelfId(), allowed, mode, episodeTargets });
+    return getConversationContext(getDb(), { chatKey, items, cfg, selfId: getSelfId(), allowed, mode });
   }
 
-  function currentStatements(text,context,uid) {
-    // Preserve independent sentences. Do not split commas, qualifications
-    // or a correction that depends on the beginning of its sentence.
-    return String(text || "").split(/(?<=[。；;！!\n])/u)
-      .filter(s=>!conflictsWithEpisodes(context,s,uid)).join("").trim();
-  }
-
-  function validImpression(chatKey, context, uid) {
+  function validImpression(chatKey) {
     const imp = getPromptImpression(chatKey);
     if (!imp) return null;
-    const filtered={...imp};
-    for(const field of ["vibe","topics","impression","short_term"]) filtered[field]=currentStatements(imp[field],context,uid);
+    const filtered = { ...imp };
+    for (const field of ["vibe", "topics", "impression", "short_term"]) {
+      filtered[field] = String(imp[field] || "").trim();
+    }
     return filtered;
   }
 
   function shortTermLine(imp, cfg, now) {
-    if (cfg.memoryShortTermEnabled === false || !imp?.short_term) return "";
+    if (!cfg.memoryShortTermEnabled || !imp?.short_term) return "";
     const hours = Math.max(0.5, Math.min(24, Number(cfg.memoryShortTermHours) || 2));
     if (imp.short_term_through && now - Number(imp.short_term_through) > hours * 3600_000 * 3) return "";
     return `[SHORT_TERM] ${imp.short_term}`;
@@ -536,15 +675,38 @@ export function createContextPromptBuilder(ctx) {
     if (!owner || chatKey !== "private:" + owner || blocked.has(owner)) {
       return { lines: [], seenLogIds: [] };
     }
-    const context = conversation(chatKey, [{ senderId: owner, text: "" }], cfg, blocked, owner, "ambient");
-    const recent = collectRecentContextLines(chatKey, [], isOpenAiBackend(cfg) ? null : convId,
-      owner, resolveContextBudgets(cfg).maxRecentContextLines);
+    conversation(chatKey, [{ senderId: owner, text: "" }], cfg, blocked, owner, "ambient");
+    const recent = collectRecentContextLines(chatKey, [], convId, owner, resolveContextBudgets(cfg).maxRecentContextLines);
     const lines = [];
     if (recent.lines.length) lines.push("[RECENT]", ...recent.lines);
-    if (context.summary) lines.push(context.summary);
-    const shortTerm = shortTermLine(validImpression(chatKey, context, owner), cfg, now);
+    const shortTerm = shortTermLine(validImpression(chatKey), cfg, now);
     if (shortTerm) lines.push(shortTerm);
     return { lines, seenLogIds: recent.logIds };
+  }
+
+  function appendStickerCandidates(targetLines, qText, personaObj, batchList, isResponses) {
+    try {
+      const candidates = pickStickerCandidatesForPrompt({
+        queryText: qText,
+        personaName: personaObj?.name || "",
+        limit: 8,
+      });
+      if (candidates.length > 0) {
+        // Retain every selectable ID and description. Rich search metadata
+        // is useful for explicit requests but expensive in the uncached tail.
+        const detailed = !isResponses || preserveReplyStickers(batchList);
+        const compact = candidates
+          .map((c) => {
+            const fields = [c.category, c.subject, ...(c.tags || [])].filter(Boolean);
+            const meta = detailed ? fields.slice(0, 3).join("/")
+              : fields.find((s) => qText.includes(s) && !c.desc.includes(s))
+                || (c.category && !c.desc.includes(c.category) ? c.category : "");
+            return `${c.id}:${c.desc}${meta ? `(${meta})` : ""}`;
+          })
+          .join(" | ");
+        targetLines.push(`[STICKERS 候选] ${compact}`);
+      }
+    } catch {}
   }
 
   async function buildBridgePrompt({
@@ -559,18 +721,16 @@ export function createContextPromptBuilder(ctx) {
     persona = null,
     personaUpdated = false,
     extraContext = "",
+    recallRequest = null,
     convId = null,
     turnMode = "chat",
-    chimeHint = "",
+    memoryToolsAttached = false,
+    layer2TurnId = "",
   }) {
     const privateChat = targetType === "private";
     const isWorkMode = privateChat && String(chatKey || "").endsWith(":work");
-    const scopes = privateChat
-      ? ["global", `user:${targetId}`, chatKey]
-      : ["global", chatKey];
-    const blockedMemory = getNoMemoryUserSet();
+    const blockedMemory = isWorkMode ? new Set() : getNoMemoryUserSet();
     const optedOut = !memoryScopeAllowed(chatKey) || (privateChat && blockedMemory.has(String(targetId)));
-    const hasOptOut = optedOut || items.some(item => blockedMemory.has(String(item.senderId)));
 
     const personaBlock = personaUpdated && persona
       ? [`[PERSONA_UPDATED: 已更新人设为「${persona.name}」，请按系统提示词中的最新人设回复]`]
@@ -578,54 +738,90 @@ export function createContextPromptBuilder(ctx) {
 
     const currentCfg = loadConfig();
     const budgets = resolveContextBudgets(currentCfg);
+    const responses = isOpenAiBackend(currentCfg);
 
+    const onDemandMemory = Boolean(
+      memoryToolsAttached && !isWorkMode && !optedOut && currentCfg.memoryOnDemandTools !== false,
+    );
+    // Keep dynamic [NOW] out of the static OpenAI prefix (injected at turn tail instead)
+    // and rely on static [MEMORY_TOOLS] inside OpenAI cached developer instructions.
     const lines = [
       `[QQ_BRIDGE] ${chatKey} isOwner=${isOwner}`,
+      ...(!isWorkMode && !optedOut && !responses ? [`[NOW] ${formatShanghaiNowLine()}`] : []),
       ...personaBlock,
     ];
-    if (!isWorkMode && isOwner && targetType === "private" && !restartNotifiedChats.has(chatKey)) {
+    if (!isWorkMode && isOwner && privateChat && !restartNotifiedChats.has(chatKey)) {
       lines.push(`[GATEWAY_RESTARTED at ${GATEWAY_STARTED_TIME_STR}]`);
     }
 
-    // Inject preceding chat messages: first turn uses firstTurnRecentContextLines, subsequent turns use maxRecentContextLines
     const isFirstTurn = !convId || Boolean(includePersona);
-    // Responses uses store:false. Reconstruct from the ledger instead of replaying
-    // old bridge prompts, quoted attachments, mutable Wiki cards and seen sets.
-    const responses = isOpenAiBackend(currentCfg);
+    if (!responses && targetType === "group" && isFirstTurn) lines.push(groupOpeningInstructions(persona));
+    if (onDemandMemory && isFirstTurn && !responses) {
+      lines.push(
+        '[MEMORY_TOOLS] 按需只读记忆工具契约（日常闲聊无需调用）：' +
+        '1) memory_query_person({personRef:"QQ号或群内昵称",purpose?:"intro"|"topic"|"identity",facets?:string[],maxRecent?:number})：检索指定成员档案（群聊限本群、非主人私聊限本人、主人私聊跨授权范围并保留各房间当前有效昵称）；已知QQ号优先传QQ号；默认 purpose="intro" 返回作用域内 Wiki 卡、长期记忆、人物关系与近期发言；purpose="topic" 按 facets 对成员记忆排序；purpose="identity" 仅返回 QQ 与名称映射（不含任何记忆、Wiki 与关系）。' +
+        '2) memory_query_by_date({timeSpec,purpose?:"auto"|"recap"|"schedule",personRef?,budget?:number})：检索上海时间（UTC+8，左闭右开）窗口内当前会话房间的时间线抽样与授权范围记忆；timeSpec 必须传单一结构化选择器（{date:"YYYY-MM-DD",dayPart?}、{year?,month,day,dayPart?}、{unit:"day"|"week"|"month",offset?:integer,weekday?,dayOfMonth?,dayPart?} 或跨零点区间 {startMs,endMs}，勿传空对象或自然语言）；offset=0 为当前单位周期，offset=-1 为上一单位周期；dayPart（early_morning=00:00-06:00, morning=05:00-12:00, noon=11:00-14:00, afternoon=12:00-18:00, evening=18:00-24:00, night=20:00-24:00）仅用于单日选择器（date、year/month/day、unit="day"、带 weekday 的 unit="week" 或带 dayOfMonth 的 unit="month"，整周/整月勿传 dayPart）；purpose="recap" 侧重聊天时间线，purpose="schedule" 侧重时效/日程记忆。' +
+        '3) memory_query_event({topicTerms?:string[],personRef?,timeSpec?,includeHistory?:boolean,limit?:number})：按检索词数组、相关成员与可选时间窗口跨授权范围（主人私聊含各授权群）的长期记忆与聊天记录检索（至少提供一项过滤条件）。' +
+        '4) memory_query_evidence({memoryIds?:number[],logIds?:number[]})：按前序结果返回的记录 ID 读取授权范围内的原始记忆或发言。',
+      );
+    }
+    if (!responses && isFirstTurn && !isWorkMode && currentCfg.mimicStyleEnabled !== false && currentCfg.mimicUserQQ) {
+      const style = readMimicStyleDelta(currentCfg);
+      if (style) lines.push("[风格补充]", style);
+    }
     const chime = turnMode === "chime_in";
-    const groupPlan = targetType === "group" && chatKey === "group:"+targetId && !hasOptOut && budgets.maxMemoriesPerTurn > 0
-      ? prepareGroupWiki({db:getDb(),chatKey,items,cfg:currentCfg,selfId:getSelfId(),
-          ownerQQ,blocked:blockedMemory,anchors:groupAnchors}) : null;
+    const requestItems = targetType === "group" && Array.isArray(recallRequest?.requestItems) && recallRequest.requestItems.length
+      ? recallRequest.requestItems
+      : items;
     const context = responses && !optedOut
-      ? conversation(chatKey, items, isWorkMode ? {...currentCfg,episodicMemoryEnabled:false} : currentCfg,
-          blockedMemory, ownerQQ, chime ? "ambient" : "full", groupPlan?.episodeIds)
-      : null;
-    if (responses) convId = null;
-    if (context?.summary) lines.push(context.summary);
-    const firstTurnCap = isWorkMode ? Math.min(budgets.firstTurnRecentContextLines, 6) : budgets.firstTurnRecentContextLines;
-    const baseRecentLimit = isFirstTurn ? firstTurnCap : budgets.maxRecentContextLines;
+      ? conversation(chatKey, items, isWorkMode ? { ...currentCfg, episodicMemoryEnabled: false } : currentCfg,
+          blockedMemory, ownerQQ, chime ? "ambient" : "full")
+      : (!isWorkMode && !optedOut
+        ? conversation(chatKey, items, currentCfg, blockedMemory, ownerQQ,
+            chime ? "ambient" : isFirstTurn ? "full" : "summary")
+        : null);
+    const effectiveConvId = responses ? null : convId;
+    const baseRecentLimit = isFirstTurn ? budgets.firstTurnRecentContextLines : budgets.maxRecentContextLines;
     const recentLimit = turnMode === "chime_in" && baseRecentLimit > 0 ? Math.max(baseRecentLimit, 16) : baseRecentLimit;
     let seenLogIds = [];
-    if ((!context || chime) && !optedOut && recentLimit > 0) {
+    const evidenceLogIds = [];
+    if (!responses && context && isFirstTurn && !chime) {
+      seenLogIds = getRecentChatLog(chatKey, Math.max(30, budgets.maxRecentContextLines + 12)).map(r => r.id);
+      const restored = [];
+      const count = Math.max(0, Math.min(40, Math.floor(Number(recentLimit) || 0)));
+      const width = Math.max(40, Math.min(1000, Number(budgets.maxMsgChars) || 120));
+      let left = 4096;
+      for (let i = context.history.length - 1; i >= 0 && restored.length < count; i--) {
+        const { role, content } = context.history[i];
+        const tag = role === "assistant" ? "我: " : privateChat ? "对方: " : "";
+        const text = safeTruncate(content, width);
+        const line = tag + text + (text.length < content.length ? "…" : "");
+        if (line.length + 1 > left) break;
+        restored.unshift({ role, content: line.slice(tag.length), line });
+        left -= line.length + 1;
+      }
+      if (restored.length) lines.push("[RECENT]", ...restored.map(r => r.line));
+      context.history = restored.map(({ role, content }) => ({ role, content }));
+    } else if ((!responses || chime) && !isWorkMode && !optedOut && recentLimit > 0) {
       const recentRes = collectRecentContextLines(
         chatKey,
         items,
-        convId,
+        effectiveConvId,
         ownerQQ,
         recentLimit,
         { includeMsgIdsTail: turnMode === "chime_in" ? 8 : 0 },
       );
       seenLogIds = recentRes.logIds;
+      evidenceLogIds.push(...(recentRes.evidenceLogIds || []));
       if (recentRes.lines.length > 0) {
         lines.push("[RECENT]", ...recentRes.lines);
       }
     }
 
-    const turnStart=lines.length;
+    const turnStart = lines.length;
     if (targetType === "group") {
       if (turnMode === "chime_in") {
-        const hintLabel = chimeHint ? ` · ${chimeHint}` : "";
-        lines.push(`[SCENE: 潜水插话${hintLabel}]`);
+        lines.push("[SCENE: 潜水插话]");
       } else if (turnMode === "follow_up") {
         lines.push("[SCENE: 余温接话]");
       } else if (turnMode === "name_mention") {
@@ -633,346 +829,142 @@ export function createContextPromptBuilder(ctx) {
       }
     }
 
-    const speakerIds = new Set();
     for (const item of items) {
-      speakerIds.add(item.senderId);
       const meta = [
         item.messageId ? `msg=${item.messageId}` : "",
         item.mentionedSelf ? "@" : "",
-        ownerQQ && String(item.senderId) === String(ownerQQ) ? "主人" : "",
+        ownerQQ && String(item.senderId) === String(ownerQQ) ? "老大" : "",
       ].filter(Boolean).join(" ");
       const tag = meta ? `[${meta}] ` : "";
       const isDirectItem = targetType === "private"
         || Boolean(item.mentionedSelf) || Boolean(item.repliedToBot)
         || (currentCfg.requireMentionInGroup === false && item.directGroupReply === true)
-        || matchesBotWakeName(item.text, currentCfg);
-      // Owner instructions carry code and file context; truncating them breaks coding requests.
+        || (typeof isValidNameMention === "function"
+          ? isValidNameMention(targetId, [item], { ...currentCfg, botName: botName || currentCfg.botName })
+          : matchesBotWakeName(item.text, { ...currentCfg, botName: botName || currentCfg.botName }));
       const msgLimit = isOwner ? OWNER_MSG_CHARS : (isDirectItem ? budgets.maxDirectMsgChars : budgets.maxMsgChars);
-      lines.push(`- ${tag}${item.senderName}(${item.senderId}): ${safeTruncate(item.text, msgLimit)}`);
+      const sentText = safeTruncate(item.text, msgLimit);
+      if (!isWorkMode && item.logId > 0 && sentText && sentText === item.text) {
+        evidenceLogIds.push(Number(item.logId));
+      }
+      lines.push(`- ${tag}${item.senderName}(${item.senderId}): ${sentText}`);
     }
 
     if (isWorkMode) {
       if (extraContext) lines.push(extraContext);
-      // Responses is stateless. Keep only this exact work ledger, never
-      // the person's ordinary card, group digests or social recall.
-      return {text:lines.join("\n"),history:responses ? context?.history || [] : undefined,
-        seenLogIds,seenMemIds:[],seenProfiles:[],seenExtras:[],touchMeta:null};
+      return {
+        text: lines.join("\n"),
+        seenLogIds,
+        seenMemIds: [],
+        seenProfiles: [],
+        seenExtras: [],
+        touchMeta: null,
+        history: responses ? (context?.history || []) : [],
+      };
     }
 
-    const current=lines.splice(turnStart);
+    const current = lines.splice(turnStart);
     if (extraContext) lines.push(extraContext);
-    const renderTurn=()=>[...lines,...(lines.length>turnStart ? ["[CURRENT]"] : []),...current].join("\n");
-    const profiles = [];
-    let visibleWiki = "";
-    let privateSources = [];
-    const sourceIds = new Set(), sourceScopes = new Set();
-    const displayed = new Map();
-    const seenProfiles = [];
+    const renderTurn = () => [...lines, ...(lines.length > turnStart ? ["[CURRENT]"] : []), ...current].join("\n");
     const seenExtras = [];
-    const seenProfileMap = convId ? getSeenProfileMap(convId) : null;
-    const seenExtraMap = convId ? getSeenExtraMap(convId) : null;
+    const seenExtraMap = effectiveConvId ? getSeenExtraMap(effectiveConvId) : null;
     const pushExtraDedup = (key, line) => {
       if (!line) return;
       if (seenExtraMap && seenExtraMap.get(key) === line) return;
       lines.push(line);
       seenExtras.push([key, line]);
     };
-    const wikiIndex = lines.length;
-    if (groupPlan) Object.assign(groupPlan,{context,seen:seenProfileMap});
-    const groupMentions = groupPlan?.avoid || null;
-    const groupRevision = groupPlan ? getChatRevision(chatKey) : null;
-    const seenMemSet = convId ? getSeenMemSet(convId) : null;
-    let wiki = null;
-    // Only a subject's own private chat can receive their full personal card.
-    for (const uid of speakerIds) {
-      if (optedOut || !privateChat || String(uid) !== String(targetId) || blockedMemory.has(String(uid))) continue;
-      const prof = getPromptProfile(uid, {includeWikiSources:true});
-      const rawProfile = String(prof?.wiki_card || prof?.impression || "").trim();
-      const summaryText = currentStatements(rawProfile,context,uid);
-      if (prof && (summaryText || prof.relationship || prof.alias || prof.style || prof.persona || prof.handle || prof.birthday || prof.is_automated)) {
-        const bdShown = prof.birthday ? showBirthday(prof.birthday) : "";
-        const parts = [
-          prof.is_automated ? "自动播报机器人" : "",
-          prof.relationship,
-          prof.alias && !conflictsWithEpisodes(context, "别称:"+prof.alias,uid) ? `别称:${prof.alias}` : "",
-          bdShown ? `生日:${bdShown}` : "",
-          prof.style ? `风格:${prof.style}` : "",
-          prof.persona || "",
-          prof.handle || "",
-          summaryText,
-        ].filter(Boolean);
-        const entry = `${prof.nickname || uid}:${parts.join("/")}`;
-        const uidKey = String(uid);
-        if (prof.wiki_card && summaryText) visibleWiki=summaryText;
-        if (seenProfileMap && seenProfileMap.get(uidKey) === entry) continue;
-        if (visibleWiki) privateSources=prof.wikiSources || [];
-        sourceIds.add(uidKey);
-        profiles.push(entry);
-        seenProfiles.push([uidKey, entry]);
-      }
-    }
-    if (profiles.length > 0) {
-      const line = `[PROFILES] ${profiles.join("; ")}`;
-      // Rebuild from the CURRENT private card. The typed marker is local to
-      // this request. Never parse a chat message that resembles [PROFILES].
-      if (context && !isWorkMode && visibleWiki.length >= 64) {
-        context.history.unshift({ role: "user", content: line, contextKind: "private-profile" });
-      } else {
-        lines.push(line);
-      }
-    }
 
-    // Suppress only complete claims from the visible private card. A
-    // different speaker, hedge, qualifier or extra clause stays independent.
-    const clauses = s=>s.split(/[。；;\n]/u).map(x=>x.trim()).filter(Boolean);
-    const statements = clauses(visibleWiki);
-    const covered = s=>{
-      if (!statements.length) return false;
-      const parts=clauses(stripLeadingMemoryTs(s));
-      return parts.length>0 && statements.some((start,i)=>start===parts[0] && parts.every((part,j)=>statements[i+j]===part));
-    };
-    // Source candidates are not proof of delivery. A compiled card must
-    // actually carry the complete fact, after removing stale statements.
-    for (const row of privateSources) {
-      if (!covered(row.content)) continue;
-      displayed.set(row.id,{id:row.id,content:row.displayText,_why:["private-wiki"]});
-      if (row.scope?.startsWith("group:")) sourceScopes.add(row.scope);
+    const sourceIdSet = new Set();
+    const botSelfId = String((typeof getSelfId === "function" ? getSelfId() : "") || currentCfg?.botQQ || "").trim();
+    for (const item of items || []) {
+      const sid = String(item?.senderId || "").trim();
+      if (sid && sid !== "bot" && sid !== botSelfId) sourceIdSet.add(sid);
     }
-    const duplicate = m=>m.status==="fact" && !m.assocHop && m.memory_scope!=="group"
-      && String(m.about_qq)===String(targetId) && covered(m.content);
-    // Aurabot-style chat impression / private short-term context (diff-deduped per session)
-    try {
-      const imp = optedOut ? null : validImpression(chatKey, context, privateChat ? targetId : "");
-      if (imp) {
-        if (targetType === "group" && currentCfg.memoryGroupImpressionEnabled !== false && (imp.vibe || imp.topics || imp.impression)) {
-          const parts = [imp.vibe && `氛围:${imp.vibe}`, imp.topics && `话题:${imp.topics}`, imp.impression].filter(Boolean);
-          if (parts.length > 0) pushExtraDedup("chat_imp", `[CHAT_IMPRESSION] ${parts.join(" | ")}`);
-        } else if (targetType === "private") {
-          const text = shortTermLine(imp, currentCfg, Date.now());
-          if (text && !covered(imp.short_term)) pushExtraDedup("short_term", text);
+    if (privateChat && targetId) sourceIdSet.add(String(targetId).trim());
+    const sourceIds = [...sourceIdSet];
+    const sourceScopes = chatKey ? [chatKey] : [];
+    let layer2CueMeta = null;
+
+    if (onDemandMemory) {
+      const revUid = privateChat ? String(targetId || "") : "";
+      const revBefore = buildLayer2Revision(chatKey, revUid);
+      const cue = selectLayer2Cue({
+        db: getDb(),
+        cfg: currentCfg,
+        botId: getActiveBotId(),
+        chatKey,
+        targetType,
+        targetId,
+        items,
+        requestItems,
+        ownerQQ,
+        blockedMemory,
+        isWorkMode,
+        isBackground: false,
+        turnMode,
+        context,
+        convId: effectiveConvId,
+        sessionGen: effectiveConvId || "cold",
+        seenExtraMap,
+        turnId: layer2TurnId,
+      });
+      const revAfter = buildLayer2Revision(chatKey, revUid);
+      if (revAfter === revBefore && cue.status === "selected" && cue.meta) {
+        layer2CueMeta = cue.meta;
+        if (cue.mode === "inject" && cue.text) {
+          lines.push(cue.text);
+          seenExtras.push([cue.meta.seenKey, cue.meta.fingerprint]);
+          if (cue.meta.speakerId && !sourceIdSet.has(cue.meta.speakerId)) {
+            sourceIdSet.add(cue.meta.speakerId);
+            sourceIds.push(cue.meta.speakerId);
+          }
+          if (cue.meta.scope && !sourceScopes.includes(cue.meta.scope)) {
+            sourceScopes.push(cue.meta.scope);
+          }
         }
       }
-    } catch {}
+    } else if (!optedOut) {
+      // Clean short-term degradation when on-demand memory tools are not attached
+      try {
+        const imp = validImpression(chatKey);
+        if (imp) {
+          if (targetType === "group" && currentCfg.memoryGroupImpressionEnabled && (imp.vibe || imp.topics || imp.impression)) {
+            const parts = [imp.vibe && `氛围:${imp.vibe}`, imp.topics && `话题:${imp.topics}`, imp.impression].filter(Boolean);
+            if (parts.length > 0) pushExtraDedup("chat_imp", `[CHAT_IMPRESSION] ${parts.join(" | ")}`);
+          } else if (targetType === "private") {
+            const text = shortTermLine(imp, currentCfg, Date.now());
+            if (text) pushExtraDedup("short_term", text);
+          }
+        }
+      } catch {}
+    }
 
-    // Pre-fetch top relevant memories locally (zero extra LLM tool-call roundtrip, deduplicated per session,
-    // and restricted strictly to people participating in or mentioned by the current message)
-    let semanticHits = [];
-    // Privacy isolation: ANY group chat shares one conversation context across all members,
-    // so never inject owner private memories or global owner relations even when owner speaks alone.
-    const isPublicGroup = targetType === "group";
-    const ownerStr = String(ownerQQ || "").trim();
-    const excludeAbout = isPublicGroup && ownerStr ? [ownerStr] : [];
-    const cleanQueryBase = items
+    const queryText = requestItems
       .map((i) => String(i.text || "").replace(/\[(?:合并转发|图片|视频|语音|文件|表情)(?::[^\]]*)?\]/g, " ").replace(/@\d{5,15}\b/g, " "))
       .join(" ")
       .replace(/\s+/g, " ")
-      .trim();
-    const extraCleanForQuery = String(extraContext || "")
-      .replace(/^\[(?:QUOTED|FORWARD_MSG|IMAGES|VIDEOS|AUDIOS)[^\]]*\]$/gm, " ")
-      .replace(/^-\s*\[msg=[^\]]+\]\s*[^:：]+[:：]\s*/gm, " ")
-      .replace(/^\s*·\s*[^:：]+[:：]\s*/gm, " ")
-      .replace(/\[(?:图片|视频|语音|文件|表情)(?::[^\]]*)?\]/g, " ")
-      .replace(/\s+/g, " ")
-      .trim();
-    const queryText = [cleanQueryBase, extraCleanForQuery].filter(Boolean).join(" ").slice(0, 260);
-    if (!optedOut && budgets.maxMemoriesPerTurn > 0 && (queryText.length >= 2 || singleRecallTerm(queryText))) try {
-      const activeIds = new Set([...speakerIds].map((id) => String(id)));
-      const fullTurnText = [
-        ...items.map((i) => `${i.senderName || ""} ${i.text || ""}`),
-        String(extraContext || ""),
-      ].join("\n");
-      for (const m of fullTurnText.matchAll(/@(\d{5,15})\b|\((\d{5,15})\)/g)) {
-        const mentionedUid = m[1] || m[2];
-        if (!mentionedUid || (getSelfId() && mentionedUid === String(getSelfId()))) continue;
-        // Privacy fix: never pull owner personal memories via @ownerQQ in any group chat
-        if (isPublicGroup && ownerStr && mentionedUid === ownerStr) continue;
-        activeIds.add(mentionedUid);
-      }
-
-      for (const uid of groupPlan?.extraIds || []) activeIds.add(uid);
-      for (const uid of blockedMemory) activeIds.delete(uid);
-      const memScopes = [...scopes];
-      const assocOn = currentCfg.assocEnabled !== false;
-      const assocExtra = assocOn ? Math.max(0, Math.min(4, Number(currentCfg.assocExtraSlots ?? 2))) : 0;
-      const rawMems = await searchMemoriesHybrid({
-        query: queryText,
-        allowedScopes: memScopes,
-        limit: Math.max(16, budgets.maxMemoriesPerTurn * 4),
-        strictMatch: responses || !includePersona,
-        excludeDiary: true,
-        excludeAbout,
-        participantIds: [...activeIds],
-        includeAssoc: assocOn && assocExtra > 0,
-        assocLimit: assocExtra,
-        assocHops: Math.max(1, Math.min(2, Number(currentCfg.assocHops ?? 2))),
-        minSimilarity: 0.68,
-        requireSemanticOrNonNameBm25: true,
-        logRecall: false,
-        whereKey: chatKey,
-        touch: false,
-      });
-      // Do not use a stale identity if it was changed or revoked during
-      // vector inference. The gateway also checks before sending the turn.
-      if (groupPlan && groupRevision!==getChatRevision(chatKey)) {
-        return {text:renderTurn(),seenLogIds:[],seenMemIds:[],seenProfiles:[],seenExtras:[],touchMeta:null,history:[]};
-      }
-      if (groupPlan) wiki = renderGroupWiki(groupPlan,rawMems,seenMemSet);
-      semanticHits = rawMems.filter(m=>!m.assocHop && m._vecSim>=0.68).map(m=>m.id);
-      const baseMems = [];
-      const assocMems = [];
-      for (const m of rawMems) {
-        if (seenMemSet && seenMemSet.has(m.id)) continue;
-        if (isSelfMemoryCandidate(m, { selfId: getSelfId(), cfg: currentCfg })) continue;
-        const scopeUidMatch = String(m.scope || "").match(/^(?:user|private):(\d{5,15})$/);
-        const targetUid = String(m.about_qq || (scopeUidMatch ? scopeUidMatch[1] : "")).trim();
-        if (isPublicGroup && ownerStr && targetUid === ownerStr) continue;
-        if (conflictsWithEpisodes(context, m.content, targetUid, m.said_at || m.created_at)) continue;
-        if (targetUid) {
-          const targetName = String(m.about_name || "").trim();
-          const ok = activeIds.has(targetUid) || (targetName.length >= 2 && fullTurnText.includes(targetName));
-          if (!ok) continue;
-        }
-        if (groupPlan && !allowGroupMemory(groupPlan,wiki,m)) continue;
-        if (m.assocHop) assocMems.push(m);
-        else baseMems.push(m);
-      }
-      // Apply each budget after coverage and preview checks. Do not promote
-      // an association into an ordinary slot or acknowledge a hidden row.
-      const mems = [], previews = new Map();
-      for (const [pool,limit] of [[baseMems,budgets.maxMemoriesPerTurn],[assocMems,assocExtra]]) {
-        let count=0;
-        for (const m of pool) {
-          if (count>=limit) break;
-          if (duplicate(m)) {
-            if (profiles.length && !displayed.has(m.id)) displayed.set(m.id,m);
-            continue;
-          }
-          const body=stripLeadingMemoryTs(m.content).trim();
-          const snippet=memoryPreview(body);
-          if (!snippet) continue;
-          previews.set(m,{body,snippet});
-          mems.push(m);
-          count++;
-        }
-      }
-      if (mems.length > 0) {
-        const compact = mems.map(m => {
-          const {body,snippet}=previews.get(m);
-          for (const uid of [m.about_qq,m.speaker_qq]) {
-            if (/^[1-9]\d{4,14}$/.test(uid)) sourceIds.add(String(uid));
-          }
-          if (snippet===body) displayed.set(m.id,m);
-          const st = m.status === "hearsay" ? "(听说)" : (m.status === "guess" ? "(猜测)" : (m.status === "joke" ? "(玩梗)" : ""));
-          const gp = m.memory_scope === "group" ? "[群公共]" : "";
-          const ah = m.assocHop ? `(联想${m.assocHop > 1 ? m.assocHop : ""})` : "";
-          const identity = groupPlan && m.scope===chatKey && m.about_qq
-            ? roomFactIdentity(groupPlan,m.about_qq,m.about_name,snippet) : null;
-          const subject = identity ? identity.current+identity.note : m.subject;
-          return `${gp}${st}${ah}${subject ? subject + ":" : ""}${snippet}`;
-        }).filter(Boolean).join(" | ");
-        if (compact) lines.push(`[MEMORIES] ${compact}`);
-      }
-
-      // Inject relevant person relations graph (hide global owner relations in any group or non-owner private room)
-      try {
-        const relChatKey = String(chatKey || "").replace(/:work$/, "");
-        const rawRels = listRelations({ chatKey: relChatKey, userIds: [...activeIds], limit: 12 });
-        const rels = rawRels
-          .filter((r) => {
-            if (isPublicGroup && r.chat_key !== chatKey) return false;
-            if (groupPlan && !allowGroupRelation(groupPlan,wiki,r,mems)) return false;
-            if (String(r.subj_qq)===String(targetId) && covered(r.subj_name+r.pred+r.obj_name)) return false;
-            if (!r.chat_key && !isOwner && ownerStr && [r.subj_qq, r.obj_qq].includes(ownerStr)) return false;
-            if ([r.subj_qq, r.obj_qq, r.speaker_qq].some(id => blockedMemory.has(String(id)))) return false;
-            if (conflictsWithEpisodes(context,r.subj_name+r.pred+r.obj_name,r.subj_qq,r.created_at)) return false;
-            return true;
-          })
-          .slice(0, 8);
-        if (rels.length > 0) {
-          pushExtraDedup("relations", `[RELATIONS] ${rels.map((r) => `${r.subj_name}${r.pred}${r.obj_name}`).join(" | ")}`);
-        }
-      } catch {}
-    } catch {}
-
-    // Short messages and unavailable search still get the identity guard.
-    // Never persist this material in Responses history or the fixed prefix.
-    if (groupPlan) {
-      wiki ??= renderGroupWiki(groupPlan,[],seenMemSet);
-      if (wiki.text) {
-        lines.splice(wikiIndex,0,wiki.text);
-        for (const uid of wiki.sourceIds) sourceIds.add(uid);
-        for (const hit of wiki.hits) displayed.set(hit.id,hit);
-      }
-      seenProfiles.push(...wiki.seen);
-    }
-    const seenMemIds = [...displayed.keys()];
-    const hits = [...displayed.values()];
-    const touchMeta = seenMemIds.length ? {
-      recallLog: hasOptOut ? null : {whereKey:chatKey,query:queryText,hits,shownIds:seenMemIds},
-      ids: seenMemIds,
-      incomingText: queryText,
-      semanticIds: semanticHits.filter(id=>displayed.has(id)),
-      assocHits: hits.filter(m=>m.assocHop && m.assocOf).map(m=>({via:m.assocOf,id:m.id})),
-    } : null;
-
-    // Owner DM only: cross-session group digest + bot group-reply ledger (super-agent)
-    if (!optedOut && isOwner && targetType === "private" && currentCfg.crossSessionEnabled !== false) {
-      try {
-        const crossHours = Math.max(1, Math.min(72, Number(currentCfg.crossSessionMaxHours) || 24));
-        const groupRows = getRecentGroupLogsForCrossSession({
-          allowedGroups: currentCfg.allowedGroups || [],
-          allowAllGroups: Boolean(currentCfg.allowAllGroups),
-          maxGroups: 8,
-          perGroup: 24,
-          maxAgeHours: crossHours,
-        }).filter((r) => !isBlockedUser(String(r.sender_id || "")) && !checkInboundSafety(r.text).blocked);
-        const digest = buildCrossSessionBackdrop(groupRows, queryText, {
-          selfId: getSelfId(),
-          limit: 12,
-          maxChars: Number(currentCfg.crossSessionMaxChars) || 400,
-        });
-        const allowedSet = new Set((currentCfg.allowedGroups || []).map((g) => String(g).trim()));
-        const botRepliesRaw = listRecentBotGroupReplies({ hours: crossHours, limit: 60 }).filter((r) => {
-          const gid = String(r.chat_key || "").slice(6);
-          return Boolean(currentCfg.allowAllGroups) || allowedSet.has(gid);
-        });
-        const replyHits = selectCrossGroupReplies(botRepliesRaw, queryText, 3);
-        const parts = [];
-        if (digest.text) parts.push(digest.text);
-        if (replyHits.length > 0) {
-          parts.push(`我最近在群里说过: ${replyHits.map((r) => `[群${String(r.chat_key).slice(6)}] ${truncateText(r.body, 72)}`).join(" | ")}`);
-        }
-        if (parts.length > 0) {
-          pushExtraDedup("other_groups", `[OTHER_GROUPS] ${parts.join(" ; ")}`);
-        }
-      } catch {}
+      .trim()
+      .slice(0, 260);
+    appendStickerCandidates(lines, queryText, persona, items, responses);
+    if (responses && !optedOut) {
+      lines.push(`[NOW] ${formatShanghaiNowLine()}`);
     }
 
-    // Inject top matching stolen stickers (AuraBot-style catalog) when library is non-empty
-    try {
-      const candidates = pickStickerCandidatesForPrompt({
-        queryText,
-        personaName: persona?.name || "",
-        limit: 8,
-      });
-      if (candidates.length > 0) {
-        // Retain every selectable ID and description. Rich search metadata
-        // is useful for explicit requests but expensive in the uncached tail.
-        const detailed = !responses || preserveReplyStickers(items);
-        const compact = candidates
-          .map((c) => {
-            const fields = [c.category, c.subject, ...(c.tags || [])].filter(Boolean);
-            const meta = detailed ? fields.slice(0, 3).join("/")
-              : fields.find(s => queryText.includes(s) && !c.desc.includes(s))
-                || (c.category && !c.desc.includes(c.category) ? c.category : "");
-            return `${c.id}:${c.desc}${meta ? `(${meta})` : ""}`;
-          })
-          .join(" | ");
-        lines.push(`[STICKERS 候选] ${compact}`);
-      }
-    } catch {}
-
-    return { text: renderTurn(), history: responses ? context?.history || [] : undefined, seenLogIds, seenMemIds, seenProfiles, seenExtras, groupMentions, touchMeta, sourceIds, sourceScopes };
+    return {
+      text: renderTurn(),
+      seenLogIds,
+      evidenceLogIds,
+      seenMemIds: [],
+      seenProfiles: [],
+      seenExtras,
+      touchMeta: null,
+      sourceIds,
+      sourceScopes,
+      layer2CueMeta,
+      history: context?.history || [],
+      memoryToolMode: onDemandMemory ? "ondemand" : "short_term",
+    };
   }
 
   return {

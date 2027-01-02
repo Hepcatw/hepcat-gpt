@@ -1,3 +1,4 @@
+import { shanghaiParts as partsOf } from "../../../shared/shanghai-time.mjs";
 // Gateway quota, monitor, health, service, and profile reporting helpers.
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -12,11 +13,15 @@ import {
 } from "../../../shared/config.mjs";
 import {
   deleteUserProfile,
+  getActiveBotId,
   getChatSession,
+  getDb,
   getUserProfile,
+  isNoMemoryUser,
   listChatSessions,
   listUserProfiles,
 } from "../../../shared/memory.mjs";
+import { memoryScopeAllowed } from "../../../shared/memory-access.mjs";
 import { getCatWorkspaceDir } from "../../../shared/workspace.mjs";
 
 export function createGatewayReports(ctx) {
@@ -29,13 +34,17 @@ export function createGatewayReports(ctx) {
     setOwnerAcpClient,
     getChatAcpClient,
     setChatAcpClient,
+    getBgAcpClient,
+    setBgAcpClient,
     getOpenAiClient,
     setOpenAiClient,
     buildAcpMcpServers,
+    prepareOwnerWorkSession,
     enqueueChat,
     abortChatInFlight,
     getOwnerPrivateChatKey,
     getTrackedChatContextTokens,
+    isGroupMuted,
     listActiveMutedGroups,
     getActiveWs,
     getNextProactiveAt,
@@ -58,21 +67,6 @@ export function createGatewayReports(ctx) {
       dt = new Date(s);
     }
     if (Number.isNaN(dt.getTime())) return s;
-    const partsOf = (d) => {
-      const map = {};
-      for (const p of new Intl.DateTimeFormat("zh-CN", {
-        timeZone: "Asia/Shanghai",
-        year: "numeric",
-        month: "2-digit",
-        day: "2-digit",
-        hour: "2-digit",
-        minute: "2-digit",
-        hour12: false,
-      }).formatToParts(d)) {
-        map[p.type] = p.value;
-      }
-      return map;
-    };
     const nowP = partsOf(new Date());
     const tgtP = partsOf(dt);
     const hm = `${tgtP.hour}:${tgtP.minute}`;
@@ -227,19 +221,21 @@ export function createGatewayReports(ctx) {
     return out.join("\n");
   }
 
-  async function queryAcpUsageOnSession(acp, chatKey, sessionId, isOwnerScope) {
+  async function queryAcpUsageOnSession(acp, chatKey, sessionId, isWorkSession) {
     return enqueueChat(chatKey, async () => {
+      const options = () => ({
+        sessionId,
+        cwd: getCatWorkspaceDir(),
+        mcpServers: buildAcpMcpServers({ chatKey, isOwnerPrivate: isWorkSession, isOwnerWorkMode: isWorkSession }),
+      });
+      if (isWorkSession) await prepareOwnerWorkSession(acp, options());
       try {
         const res = await acp.prompt(sessionId, "/usage", { timeoutMs: 15000 });
         if (res?.text && res.text.trim()) {
           return { raw: res.text.trim(), durationMs: res.durationMs || 0 };
         }
       } catch {
-        await acp.loadSession({
-          sessionId,
-          cwd: getCatWorkspaceDir(),
-          mcpServers: buildAcpMcpServers({ isOwnerPrivate: isOwnerScope }),
-        });
+        await acp.loadSession(options());
         const res = await acp.prompt(sessionId, "/usage", { timeoutMs: 15000 });
         if (res?.text && res.text.trim()) {
           return { raw: res.text.trim(), durationMs: res.durationMs || 0 };
@@ -249,57 +245,8 @@ export function createGatewayReports(ctx) {
     });
   }
 
-  async function queryQuotaSnapshot(evt, cfg, { background = false } = {}) {
-    // A scheduled probe has no chat context. Never load, borrow or create a
-    // conversation (especially the owner's coding session) just to read quota.
-    if (background) return queryQuotaCli();
-    const isGroup = Boolean(evt.message_type === "group" && evt.group_id);
-    const isOwnerPrivate = Boolean(!isGroup && cfg.ownerQQ && String(evt.user_id) === String(cfg.ownerQQ));
-    const targetKey = isGroup
-      ? `group:${evt.group_id}`
-      : getOwnerPrivateChatKey(evt.user_id, isOwnerPrivate);
-
-    if (isAcpBackend(cfg)) {
-      // 1. Prefer the current chat's own idle ACP session (zero cold-start + includes live context)
-      const existing = getChatSession(targetKey);
-      if (existing?.conversationId && !chatQueues.has(targetKey)) {
-        const acp = getAcpClient({ isOwnerPrivate });
-        if (!acp.activeTurns.has(existing.conversationId)) {
-          try {
-            const hit = await queryAcpUsageOnSession(acp, targetKey, existing.conversationId, isOwnerPrivate);
-            if (hit?.raw) {
-              return { raw: hit.raw, via: "acp", includeSession: true, durationMs: hit.durationMs };
-            }
-          } catch (err) {
-            log(`ACP /usage on ${targetKey} failed, trying fallback:`, err?.message || String(err));
-          }
-        }
-      }
-
-      // 2. Borrow another already-warm, idle ACP session (quota only, zero new process)
-      try {
-        const sessions = listChatSessions()
-          .filter((s) => s.conversation_id && s.chat_key !== targetKey)
-          .sort((a, b) => (b.last_active_at || 0) - (a.last_active_at || 0));
-        for (const s of sessions) {
-          const isOwnerScope = String(s.chat_key || "").startsWith("private:");
-          const client = isOwnerScope ? getOwnerAcpClient() : getChatAcpClient();
-          const isWarm = Boolean(client && client.initialized && client.proc && !client.proc.killed && client.proc.exitCode === null);
-          if (!isWarm || chatQueues.has(s.chat_key) || client.activeTurns.has(s.conversation_id)) continue;
-          try {
-            const hit = await queryAcpUsageOnSession(client, s.chat_key, s.conversation_id, isOwnerScope);
-            if (hit?.raw) {
-              return { raw: hit.raw, via: "acp", includeSession: false, durationMs: hit.durationMs };
-            }
-          } catch (err) {
-            log(`ACP /usage borrow on ${s.chat_key} failed:`, err?.message || String(err));
-          }
-        }
-      } catch {}
-    }
-
-    // 3. Fallback to lightweight `agy usage` CLI (replaces heavy `agy -p /quota`)
-    return queryQuotaCli();
+  async function queryQuotaSnapshot() {
+    return { raw: "", via: "openai", includeSession: false, durationMs: 0 };
   }
 
   async function queryQuotaCli() {
@@ -477,12 +424,13 @@ export function createGatewayReports(ctx) {
       const effort = String(cfg.openaiReasoningEffort || "medium").trim().toLowerCase();
       lines.push("【OpenAI 后端状态】");
       lines.push(`· 主模型：${resolveModelId(cfg)}｜快速模型：${resolveFastModelId(cfg)}`);
-      lines.push(`· 默认思考：${effort}｜自动路由：${cfg.autoThinkingRouter !== false ? "开" : "关"}`);
+      lines.push(`· 默认思考：${effort}`);
       lines.push(`· 客户端：${oai ? `已初始化（内存会话 ${stats.sessionCount} 个，活跃请求 ${stats.activeRequests} 个）` : "未初始化（首条消息自动建立）"}`);
     } else {
       lines.push("【ACP 子进程】");
-      lines.push(describeAcpClientHealth("主人(owner)", getOwnerAcpClient()));
-      lines.push(describeAcpClientHealth("群聊(chat)", getChatAcpClient()));
+      lines.push(describeAcpClientHealth("主人(owner)", getOwnerAcpClient?.()));
+      lines.push(describeAcpClientHealth("群聊(chat)", getChatAcpClient?.()));
+      lines.push(describeAcpClientHealth("后台(bg)", getBgAcpClient?.()));
     }
 
     // Active & queued tasks across all chats
@@ -532,7 +480,7 @@ export function createGatewayReports(ctx) {
     lines.push(
       openAiMode
         ? "💡 子指令：/监控 会话 ｜ /监控 日志 [关键词/全部] ｜ /监控 恢复 [private|group|all]"
-        : "💡 子指令：/监控 会话 ｜ /监控 日志 [关键词/全部] ｜ /监控 恢复 [owner|chat|all]",
+        : "💡 子指令：/监控 会话 ｜ /监控 日志 [关键词/全部] ｜ /监控 恢复 [owner|chat|bg|all]",
     );
     return lines.join("\n");
   }
@@ -604,26 +552,27 @@ export function createGatewayReports(ctx) {
 
   function recoverAcpClients(scopeArg, cfg = loadConfig()) {
     const low = String(scopeArg || "").trim().toLowerCase();
-    const doOwner = !low || low === "all" || low === "全部" || low === "owner" || low === "主人" || low === "private" || low === "私聊";
-    const doChat = !low || low === "all" || low === "全部" || low === "chat" || low === "群聊" || low === "group";
     const openAiMode = isOpenAiBackend(cfg);
-    if (!doOwner && !doChat) {
-      return openAiMode ? "用法：/监控 恢复 [private|group|all]" : "用法：/监控 恢复 [owner|chat|all]";
+    const doOwner = !low || low === "all" || low === "全部" || low === "owner" || low === "主人" || (openAiMode && (low === "private" || low === "私聊"));
+    const doChat = !low || low === "all" || low === "全部" || low === "chat" || low === "群聊" || low === "group";
+    const doBg = !openAiMode && (!low || ["all","全部","bg","background","后台"].includes(low));
+    if (!doOwner && !doChat && !doBg) {
+      return openAiMode ? "用法：/监控 恢复 [private|group|all]" : "用法：/监控 恢复 [owner|chat|bg|all]";
     }
     const actions = [];
     let abortedChats = 0;
 
-    // Cancel only the selected requests before disposing their client.
-    for (const k of new Set([...activeChatRuns.keys(), ...chatQueues.keys()])) {
-      const isPrivate = String(k).startsWith("private:");
-      const isGroup = String(k).startsWith("group:");
-      if (!isPrivate && !isGroup) continue;
-      const usesOwner = openAiMode ? isPrivate
-        : (activeChatRuns.get(k)?.ownerWorker ?? (isPrivate && String(k).split(":")[1] === String(cfg.ownerQQ)));
+    // Invalidate active and queued turns before closing either worker. A
+    // casual private turn may have been escalated to the owner worker.
+    for (const key of new Set([...activeChatRuns.keys(), ...chatQueues.keys()])) {
+      if (!/^(group|private):/.test(String(key))) continue;
+      const usesOwner = openAiMode
+        ? String(key).startsWith("private:")
+        : (activeChatRuns.get(key)?.ownerWorker ?? String(key).endsWith(":work"));
       if (usesOwner ? !doOwner : !doChat) continue;
-      ctx.cancelActiveChatTurn?.(k, "manual_recovery");
-      abortChatInFlight(k);
-      activeChatRuns.delete(k);
+      ctx.cancelActiveChatTurn?.(key, "manual_recovery");
+      abortChatInFlight(key);
+      activeChatRuns.delete(key);
       abortedChats++;
     }
     if (openAiMode) {
@@ -636,36 +585,40 @@ export function createGatewayReports(ctx) {
         } else {
           actions.push("OpenAI 客户端本未初始化");
         }
-      }
-      if (!(doOwner && doChat)) {
+      } else {
         actions.push(`已清理${doOwner ? "私聊" : "群聊"}在途请求与队列`);
       }
       log(`Manual OpenAI recovery executed (scope=${low || "all"}, abortedChats=${abortedChats})`);
       return `🛠️ 单点恢复完成（网关与 OneBot 连接保持在线）：\n· ${actions.join("\n· ")}\n· 清理卡住队列：${abortedChats} 个\n下一条消息会自动发起新请求。`;
     }
-
     if (doOwner) {
-      const owner = getOwnerAcpClient();
+      const owner = getOwnerAcpClient?.();
       if (owner) {
-        setOwnerAcpClient(null);
+        setOwnerAcpClient?.(null);
         try { owner.close(); } catch {}
-        actions.push("已释放主人 ACP(owner) 进程");
+        actions.push("已释放主人工作 ACP(owner) 进程");
       } else {
-        actions.push("主人 ACP(owner) 本未运行");
+        actions.push("主人工作 ACP(owner) 本未运行");
       }
     }
 
     if (doChat) {
-      const chat = getChatAcpClient();
+      const chat = getChatAcpClient?.();
       if (chat) {
-        setChatAcpClient(null);
+        setChatAcpClient?.(null);
         try { chat.close(); } catch {}
-        actions.push("已释放群聊 ACP(chat) 进程");
+        actions.push("已释放常规对话 ACP(chat) 进程");
       } else {
-        actions.push("群聊 ACP(chat) 本未运行");
+        actions.push("常规对话 ACP(chat) 本未运行");
       }
     }
 
+    if (doBg) {
+      const background = getBgAcpClient?.();
+      setBgAcpClient?.(null);
+      try { background?.close(); } catch {}
+      actions.push(background ? "已释放后台 ACP(bg) 进程" : "后台 ACP(bg) 本未运行");
+    }
     log(`Manual ACP recovery executed (scope=${low || "all"}, abortedChats=${abortedChats})`);
     return `🛠️ 单点恢复完成（网关与 OneBot 连接保持在线）：\n· ${actions.join("\n· ")}\n· 清理卡住队列：${abortedChats} 个\n下一条消息会自动重新拉起 ACP 并接续原会话。`;
   }
@@ -754,10 +707,18 @@ export function createGatewayReports(ctx) {
     return lines.join("\n");
   }
 
-  async function isPatternRunning(pattern) {
+  async function isPatternRunning(pattern, { exclude = "" } = {}) {
     try {
-      await execFileAsync("pgrep", ["-f", pattern], { timeout: 2000 });
-      return true;
+      if (!exclude) {
+        await execFileAsync("pgrep", ["-f", pattern], { timeout: 2000 });
+        return true;
+      }
+      const { stdout } = await execFileAsync("pgrep", ["-af", pattern], { timeout: 2000 });
+      return String(stdout || "")
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .some((line) => !line.includes(exclude));
     } catch {
       return false;
     }
@@ -765,18 +726,19 @@ export function createGatewayReports(ctx) {
 
   async function buildServicesStatusReport() {
     const checks = [
-      ["QQ 主号", "/opt/QQ/qq"],
+      ["QQ 主号", "/opt/QQ/qq", { exclude: "qq2-home" }],
       ["QQ2", "user-data-dir=/root/qq2-home/.config/QQ"],
       ["SnowLuma", "snowluma"],
       ["DSH 面板", "profile web"],
       ["WebUI(:8090)", "webui.mjs"],
       ["Hepcat 网关", "hepcat-bot/sidecars/gateway/gateway.mjs"],
       ["HepcatUI(:8091)", "hepcat-bot/app/web-panel.mjs"],
+      ["SillyTavern(:8000)", "server.js --port 8000"],
       ["WorkBuddy(:3212)", "wbproxy/proxy.mjs"],
       ["Xvfb", "Xvfb :1"],
     ];
     const [statuses, wb] = await Promise.all([
-      Promise.all(checks.map(async ([name, pat]) => [name, await isPatternRunning(pat)])),
+      Promise.all(checks.map(async ([name, pat, opts]) => [name, await isPatternRunning(pat, opts)])),
       probeWbProxyHealth(),
     ]);
 
@@ -791,7 +753,7 @@ export function createGatewayReports(ctx) {
       const rep = wb.checkin.lastReport || wb.checkin.lastResult || "-";
       lines.push(`· 签到状态：${d}｜${rep}`);
     }
-    lines.push("💡 重启单项：/服务 重启 snow | dsh | web | qq2 | hepcatui | wbproxy");
+    lines.push("💡 重启单项：/服务 重启 snow | dsh | web | qq2 | hepcatui | wbproxy | st（酒馆详细控制发 /酒馆）");
     return lines.join("\n");
   }
 
@@ -829,21 +791,312 @@ export function createGatewayReports(ctx) {
       const wb = await probeWbProxyHealth();
       return `✅ WorkBuddy 反代已重启：${wb.alive ? `HTTP ${wb.status} (${wb.latencyMs}ms)` : (String(stdout || "").trim() || "请稍候检查")}`;
     }
+    if (t === "st" || t === "sillytavern" || t === "tavern" || t === "酒馆") {
+      return await controlSillyTavern("restart");
+    }
     if (t === "hepcat" || t === "gateway") {
       return "重启 Hepcat 网关本身请直接发 /重启（或只恢复卡死 ACP 发 /监控 恢复）。";
     }
     if (t === "qq" || t === "qq主号") {
       return "⚠️ 重启 QQ 主号会断开当前 OneBot 连接且可能需扫码，为防失联已禁止误触；如确需重启请在控制台 http://127.0.0.1:8090 操作。";
     }
-    return "支持重启的服务：snow、dsh、web、qq2、hepcatui、wbproxy（用法：/服务 重启 wbproxy）";
+    return "支持重启的服务：snow、dsh、web、qq2、hepcatui、wbproxy、st（用法：/服务 重启 st）";
   }
 
-  function formatProfileReport(argRaw) {
+  const ST_DIR = "/opt/SillyTavern";
+  const ST_PORT = 8000;
+  const ST_URL = `http://127.0.0.1:${ST_PORT}`;
+  const ST_LOG = "/root/logs/sillytavern.log";
+  const ST_MATCH = "server.js --port 8000";
+
+  async function findSillyTavernPids() {
+    try {
+      const { stdout } = await execFileAsync("pgrep", ["-f", ST_MATCH], { timeout: 2000 });
+      return String(stdout || "")
+        .trim()
+        .split(/\s+/)
+        .map((s) => Number(s))
+        .filter((n) => Number.isInteger(n) && n > 1);
+    } catch {
+      return [];
+    }
+  }
+
+  async function probeSillyTavernHealth() {
+    const result = { alive: false, status: 0, latencyMs: 0, version: null };
+    const t0 = Date.now();
+    try {
+      const res = await fetch(`${ST_URL}/version`, {
+        signal: AbortSignal.timeout(2500),
+      });
+      result.status = res.status;
+      result.latencyMs = Date.now() - t0;
+      result.alive = res.ok;
+      if (res.ok) {
+        result.version = await res.json().catch(() => null);
+      }
+    } catch {}
+    return result;
+  }
+
+  async function waitForSillyTavernReady(maxWaitMs = 25000) {
+    const deadline = Date.now() + maxWaitMs;
+    while (Date.now() < deadline) {
+      const probe = await probeSillyTavernHealth();
+      if (probe.alive) return probe;
+      const pids = await findSillyTavernPids();
+      if (pids.length === 0) return probe;
+      await new Promise((r) => setTimeout(r, 1200));
+    }
+    return await probeSillyTavernHealth();
+  }
+
+  async function readSillyTavernGitMeta() {
+    const meta = { pkgVersion: "", branch: "", rev: "" };
+    try {
+      const pkg = JSON.parse(fs.readFileSync(path.join(ST_DIR, "package.json"), "utf8"));
+      meta.pkgVersion = String(pkg?.version || "");
+    } catch {}
+    try {
+      const { stdout } = await execFileAsync("git", ["-C", ST_DIR, "rev-parse", "--abbrev-ref", "HEAD"], { timeout: 3000 });
+      meta.branch = String(stdout || "").trim();
+    } catch {}
+    try {
+      const { stdout } = await execFileAsync("git", ["-C", ST_DIR, "rev-parse", "--short", "HEAD"], { timeout: 3000 });
+      meta.rev = String(stdout || "").trim();
+    } catch {}
+    return meta;
+  }
+
+  function spawnSillyTavernDetached() {
+    fs.mkdirSync(path.dirname(ST_LOG), { recursive: true });
+    const outFd = fs.openSync(ST_LOG, "a");
+    try {
+      const child = spawn(process.execPath, ["server.js", "--port", String(ST_PORT), "--browserLaunchEnabled", "false"], {
+        cwd: ST_DIR,
+        detached: true,
+        stdio: ["ignore", outFd, outFd],
+        env: {
+          ...process.env,
+          HOME: "/root",
+          NODE_ENV: "production",
+          TZ: "Asia/Shanghai",
+          PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        },
+      });
+      child.unref();
+      return child.pid;
+    } finally {
+      try { fs.closeSync(outFd); } catch {}
+    }
+  }
+
+  async function stopSillyTavernProcess() {
+    const pids = await findSillyTavernPids();
+    if (pids.length === 0) return { stopped: false, pids: [] };
+    for (const pid of pids) {
+      try { process.kill(pid, "SIGTERM"); } catch {}
+    }
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      const left = await findSillyTavernPids();
+      if (left.length === 0) return { stopped: true, pids };
+      await new Promise((r) => setTimeout(r, 300));
+    }
+    const still = await findSillyTavernPids();
+    for (const pid of still) {
+      try { process.kill(pid, "SIGKILL"); } catch {}
+    }
+    await new Promise((r) => setTimeout(r, 300));
+    return { stopped: true, pids };
+  }
+
+  function readSillyTavernLogTail(linesCount = 25) {
+    try {
+      const stat = fs.statSync(ST_LOG);
+      const readSize = Math.min(stat.size, 32 * 1024);
+      const fd = fs.openSync(ST_LOG, "r");
+      const buf = Buffer.alloc(readSize);
+      fs.readSync(fd, buf, 0, readSize, Math.max(0, stat.size - readSize));
+      fs.closeSync(fd);
+      const text = buf.toString("utf8");
+      const arr = text.split(/\r?\n/).filter((l) => l.trim().length > 0);
+      return arr.slice(-Math.max(5, Math.min(60, linesCount))).join("\n") || "(日志为空)";
+    } catch {
+      return "(暂无 SillyTavern 日志)";
+    }
+  }
+
+  function getSillyTavernLanUrls() {
+    const ifaces = os.networkInterfaces();
+    const urls = [];
+    for (const [name, addrs] of Object.entries(ifaces)) {
+      if (/^tun/i.test(name)) continue;
+      for (const a of addrs || []) {
+        if (a && a.family === "IPv4" && !a.internal && a.address && !a.address.startsWith("198.18.")) {
+          urls.push(`http://${a.address}:${ST_PORT}`);
+        }
+      }
+    }
+    return urls;
+  }
+
+  async function buildSillyTavernStatusReport() {
+    const [pids, probe, gitMeta] = await Promise.all([
+      findSillyTavernPids(),
+      probeSillyTavernHealth(),
+      readSillyTavernGitMeta(),
+    ]);
+    const running = pids.length > 0;
+    const rssMb = running ? readProcRssMb(pids[0]) : null;
+    const ver = probe.version?.pkgVersion || gitMeta.pkgVersion || "未知";
+    const branch = probe.version?.gitBranch || gitMeta.branch || "release";
+    const rev = probe.version?.gitRevision || gitMeta.rev || "-";
+    const latestTag = probe.version?.isLatest === true
+      ? "（已是最新 ✅）"
+      : probe.version?.isLatest === false
+        ? "（有新版本可用 ⬆️）"
+        : "";
+    const lanUrls = getSillyTavernLanUrls();
+    const lines = [
+      "🍺 SillyTavern 酒馆状态",
+      `· 进程状态：${running ? `运行中 ✅ (PID ${pids.join(",")}${rssMb != null ? `, 内存 ${rssMb}MB` : ""})` : "未运行 ❌"}`,
+      `· 接口连通：${probe.alive ? `正常 HTTP ${probe.status} (${probe.latencyMs}ms)` : (running ? "启动/编译中 ⏳" : "未监听")}`,
+      `· 当前版本：v${ver} (${branch}@${rev})${latestTag}`,
+      `· 本机地址：${ST_URL}`,
+      ...(lanUrls.length > 0 ? [`· 局域网地址：${lanUrls.join(" | ")}`] : []),
+      "💡 指令：/酒馆 [状态|启动|停止|重启|打开|日志 [行数]|更新]",
+    ];
+    return lines.join("\n");
+  }
+
+  async function controlSillyTavern(actionRaw, extraArg = "") {
+    const act = String(actionRaw || "status").trim().toLowerCase();
+    if (!act || act === "状态" || act === "status" || act === "st") {
+      return await buildSillyTavernStatusReport();
+    }
+    if (act === "启动" || act === "开" || act === "start" || act === "up") {
+      const existing = await findSillyTavernPids();
+      if (existing.length > 0) {
+        const probe = await probeSillyTavernHealth();
+        return `🍺 SillyTavern 已在运行中（PID ${existing.join(",")}，${probe.alive ? `HTTP ${probe.status}` : "正在初始化"}）\n· 地址：${ST_URL}`;
+      }
+      if (!fs.existsSync(path.join(ST_DIR, "server.js"))) {
+        return `❌ 未找到 SillyTavern 目录：${ST_DIR}`;
+      }
+      const pid = spawnSillyTavernDetached();
+      const probe = await waitForSillyTavernReady(25000);
+      if (probe.alive) {
+        const ver = probe.version?.pkgVersion ? ` v${probe.version.pkgVersion}` : "";
+        return `✅ SillyTavern${ver} 已启动（PID ${pid}，${probe.latencyMs}ms）\n· 地址：${ST_URL}`;
+      }
+      const stillAlive = (await findSillyTavernPids()).length > 0;
+      return stillAlive
+        ? `⏳ SillyTavern 已拉起（PID ${pid}），前端资源可能还在编译中，稍候发 /酒馆 状态 确认或看 /酒馆 日志。`
+        : `❌ SillyTavern 启动后退出，最近日志：\n${readSillyTavernLogTail(12)}`;
+    }
+    if (act === "停止" || act === "关" || act === "stop" || act === "down") {
+      const res = await stopSillyTavernProcess();
+      return res.stopped
+        ? `🛑 已停止 SillyTavern（释放 PID ${res.pids.join(",")}）。`
+        : "🍺 SillyTavern 当前本来就没有在运行。";
+    }
+    if (act === "重启" || act === "restart" || act === "reload") {
+      await stopSillyTavernProcess();
+      const pid = spawnSillyTavernDetached();
+      const probe = await waitForSillyTavernReady(25000);
+      if (probe.alive) {
+        const ver = probe.version?.pkgVersion ? ` v${probe.version.pkgVersion}` : "";
+        return `✅ SillyTavern${ver} 已重启就绪（PID ${pid}，${probe.latencyMs}ms）\n· 地址：${ST_URL}`;
+      }
+      const stillAlive = (await findSillyTavernPids()).length > 0;
+      return stillAlive
+        ? `⏳ SillyTavern 已重启（PID ${pid}），仍在初始化/编译前端，稍候发 /酒馆 查看。`
+        : `❌ SillyTavern 重启失败，最近日志：\n${readSillyTavernLogTail(12)}`;
+    }
+    if (act === "打开" || act === "open" || act === "url") {
+      let startNote = "";
+      const pids = await findSillyTavernPids();
+      if (pids.length === 0) {
+        const pid = spawnSillyTavernDetached();
+        const probe = await waitForSillyTavernReady(20000);
+        startNote = probe.alive ? `已自动启动（PID ${pid}）并` : `已后台拉起（PID ${pid}）并`;
+      }
+      try {
+        await execFileAsync("/usr/local/bin/phonectl", ["app", "open-url", ST_URL], { timeout: 10000 });
+        return `🍺 ${startNote}在手机浏览器打开 SillyTavern：${ST_URL}`;
+      } catch (err) {
+        return `⚠️ ${startNote}尝试唤起手机浏览器失败（${err?.message || String(err)}），可手动访问：${ST_URL}`;
+      }
+    }
+    if (act === "日志" || act === "log" || act === "logs") {
+      const n = Number(extraArg) || 25;
+      return `📜 SillyTavern 最近日志（${n} 行）：\n${readSillyTavernLogTail(n)}`;
+    }
+    if (act === "更新" || act === "update" || act === "upgrade") {
+      const env = {
+        ...process.env,
+        HOME: "/root",
+        NODE_ENV: "production",
+        PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+      };
+      const before = await readSillyTavernGitMeta();
+      const branch = before.branch || "release";
+      const { stdout: statusOut } = await execFileAsync("git", ["-C", ST_DIR, "status", "--porcelain"], { timeout: 5000, env });
+      const dirty = Boolean(String(statusOut || "").trim());
+      let stashPopped = false;
+      if (dirty) {
+        await execFileAsync("git", ["-C", ST_DIR, "stash", "push", "-u", "-m", `auto-stash-before-update-${Date.now()}`], { timeout: 15000, env });
+      }
+      try {
+        await execFileAsync("git", ["-C", ST_DIR, "fetch", "origin", branch, "--tags", "--depth=50"], { timeout: 90000, env });
+        const { stdout: behindOut } = await execFileAsync("git", ["-C", ST_DIR, "rev-list", "--count", `HEAD..origin/${branch}`], { timeout: 5000, env });
+        const behind = Number(String(behindOut || "0").trim()) || 0;
+        if (behind === 0) {
+          if (dirty) {
+            await execFileAsync("git", ["-C", ST_DIR, "stash", "pop"], { timeout: 15000, env }).catch(() => {});
+            stashPopped = true;
+          }
+          return `🍺 SillyTavern 已是最新（v${before.pkgVersion} ${branch}@${before.rev}），无需更新。`;
+        }
+        await execFileAsync("git", ["-C", ST_DIR, "merge", "--ff-only", `origin/${branch}`], { timeout: 30000, env });
+        let stashNote = "";
+        if (dirty) {
+          try {
+            await execFileAsync("git", ["-C", ST_DIR, "stash", "pop"], { timeout: 15000, env });
+            stashPopped = true;
+            stashNote = "\n· 本地改动已自动重新应用";
+          } catch {
+            stashPopped = true;
+            stashNote = "\n· ⚠️ 本地改动与新版有冲突，已暂存在 git stash 中未丢失";
+          }
+        }
+        await execFileAsync("npm", ["install", "--no-save", "--no-audit", "--no-fund", "--loglevel=error", "--no-progress", "--omit=dev", "--ignore-scripts"], { cwd: ST_DIR, timeout: 120000, env });
+        const after = await readSillyTavernGitMeta();
+        const restartMsg = await controlSillyTavern("restart");
+        return `⬆️ SillyTavern 更新完成：v${before.pkgVersion}(${before.rev}) → v${after.pkgVersion}(${after.rev})（合并 ${behind} 个提交）${stashNote}\n${restartMsg}`;
+      } catch (err) {
+        if (dirty && !stashPopped) {
+          await execFileAsync("git", ["-C", ST_DIR, "stash", "pop"], { timeout: 15000, env }).catch(() => {});
+        }
+        throw err;
+      }
+    }
+    return "用法：/酒馆 [状态|启动|停止|重启|打开|日志 [行数]|更新]";
+  }
+
+  function formatProfileReport(argRaw, opts = {}) {
     const raw = String(argRaw || "").trim();
     const subParts = raw ? raw.split(/\s+/) : [];
     const first = (subParts[0] || "").toLowerCase();
+    const isOwner = opts?.isOwner !== false;
+    const requesterId = String(opts?.requesterId || "").trim();
+    const chatKey = String(opts?.chatKey || "").trim();
 
-    if (first === "删" || first === "删除" || first === "del" || first === "delete" || first === "清空") {
+    if (first === "删" || first === "删除" || first === "del" || first === "delete" || first === "清空" || first === "清理") {
+      if (!isOwner) {
+        return "🔒 仅主人可以删除或清理人物档案。";
+      }
       const qqMatch = raw.match(/(\d{5,15})/);
       if (!qqMatch) return "请指定要删除档案的 QQ 号，例如：/档案 删 123456789";
       const res = deleteUserProfile(qqMatch[1]);
@@ -852,11 +1105,84 @@ export function createGatewayReports(ctx) {
         : `未找到 QQ ${qqMatch[1]} 的人物档案。`;
     }
 
-    const all = listUserProfiles(200);
-    if (all.length === 0) {
-      return "📇 当前还没有建立任何群友人物档案。";
+    const noMem = (uid) => typeof isNoMemoryUser === "function" && isNoMemoryUser(uid);
+    let all = listUserProfiles(200).filter((p) => !noMem(p.user_id));
+
+    if (!isOwner) {
+      if (!chatKey || (typeof memoryScopeAllowed === "function" && !memoryScopeAllowed(chatKey))) {
+        return "📇 当前会话未开启记忆与档案读取权限。";
+      }
+      const cfgNow = loadConfig() || {};
+      const ownerStr = String(cfgNow.ownerQQ || "").trim();
+      const isPrivateRoom = chatKey.startsWith("private:");
+      const isGroupRoom = chatKey.startsWith("group:");
+      const allowedScopes = new Set();
+      if (isPrivateRoom && requesterId) {
+        allowedScopes.add(`private:${requesterId}`);
+        allowedScopes.add(`user:${requesterId}`);
+      } else if (isGroupRoom) {
+        allowedScopes.add(chatKey);
+      }
+      const roomNameByUid = new Map();
+      try {
+        const db = getDb();
+        const botId = getActiveBotId(db);
+        if (db && botId) {
+          const senderRows = db.prepare(
+            "SELECT sender_id, sender_name FROM memory_chat_log WHERE bot_id = ? AND chat_key = ? AND memory_visible = 1 AND is_bot = 0 ORDER BY created_at DESC, id DESC LIMIT 400",
+          ).all(botId, chatKey);
+          for (const row of senderRows) {
+            const sid = String(row?.sender_id || "").trim();
+            const sname = String(row?.sender_name || "").trim();
+            if (sid && sname && !roomNameByUid.has(sid)) {
+              roomNameByUid.set(sid, sname);
+            }
+          }
+        }
+      } catch {}
+      const projectScopedProfile = (p) => {
+        const uid = String(p.user_id || "");
+        if (!uid || (ownerStr && uid === ownerStr)) return null;
+        if (isPrivateRoom) {
+          if (!requesterId || uid !== requesterId) return null;
+        } else if (isGroupRoom) {
+          const inRoom = roomNameByUid.has(uid)
+            || (Array.isArray(p.scopedFields) && p.scopedFields.some((f) => f.scope === chatKey));
+          if (!inRoom) return null;
+        } else {
+          return null;
+        }
+        const visibleFields = (Array.isArray(p.scopedFields) ? p.scopedFields : []).filter((f) => {
+          const sc = String(f?.scope || "");
+          return allowedScopes.has(sc);
+        });
+        const pickField = (fieldName) => {
+          const hit = visibleFields.find((f) => f.field === fieldName && String(f.value || "").trim());
+          return hit ? String(hit.value).trim() : "";
+        };
+        const scopedRel = pickField("relationship");
+        const scopedImp = pickField("impression");
+        const scopedAlias = pickField("alias");
+        const roomNickname = roomNameByUid.get(uid) || "";
+        if (isGroupRoom && !scopedRel && !scopedImp && !scopedAlias) return null;
+        if (isPrivateRoom && !scopedRel && !scopedImp && !scopedAlias && !roomNickname) return null;
+        return {
+          ...p,
+          nickname: roomNickname || scopedAlias || uid,
+          alias: scopedAlias,
+          relationship: scopedRel,
+          impression: scopedImp,
+          scopedFields: visibleFields,
+        };
+      };
+      all = all.map(projectScopedProfile).filter(Boolean);
     }
 
+    if (all.length === 0) {
+      return isOwner ? "📇 当前还没有建立任何群友人物档案。" : "📇 当前会话还没有可查看的人物档案。";
+    }
+
+    const delHint = isOwner ? " ｜ 删除重学：/档案 删 <QQ号>" : "";
     if (!raw || first === "列表" || first === "list" || first === "全部") {
       const top = all.slice(0, 20);
       const lines = [`📇 群友人物档案（共 ${all.length} 人，显示最近 ${top.length} 条）`];
@@ -866,21 +1192,28 @@ export function createGatewayReports(ctx) {
         const imp = String(p.impression || "").slice(0, 50) || "暂无印象";
         lines.push(`· ${name}(${p.user_id})${rel}：${imp}`);
       }
-      lines.push("💡 查看单人：/档案 <QQ号或昵称> ｜ 删除重学：/档案 删 <QQ号>");
+      lines.push(`💡 查看单人：/档案 <QQ号或昵称>${delHint}`);
       return lines.join("\n");
     }
 
     const qqMatch = raw.match(/^@?(\d{5,15})$/);
     let hits = [];
-    if (qqMatch) {
-      const exact = getUserProfile(qqMatch[1]);
-      if (exact) hits = [exact];
+    if (qqMatch && !noMem(qqMatch[1])) {
+      if (isOwner) {
+        const listed = all.find((p) => String(p.user_id) === qqMatch[1]);
+        const exact = listed || getUserProfile(qqMatch[1]);
+        if (exact) hits = [exact];
+      } else {
+        const exact = all.find((p) => String(p.user_id) === qqMatch[1]);
+        if (exact) hits = [exact];
+      }
     }
     if (hits.length === 0) {
       const kw = raw.replace(/^@/, "").toLowerCase();
       hits = all.filter((p) =>
         String(p.user_id || "").includes(kw)
         || String(p.nickname || "").toLowerCase().includes(kw)
+        || String(p.alias || "").toLowerCase().includes(kw)
         || String(p.relationship || "").toLowerCase().includes(kw)
         || String(p.impression || "").toLowerCase().includes(kw)
       ).slice(0, 8);
@@ -891,10 +1224,20 @@ export function createGatewayReports(ctx) {
     const lines = [`📇 人物档案检索「${raw}」（命中 ${hits.length} 条）`];
     for (const p of hits) {
       const ago = p.updated_at ? `${formatDurationZh(Date.now() - p.updated_at)}前更新` : "";
-      lines.push(`· ${p.nickname || p.user_id} (${p.user_id}) [${p.relationship || "未标注"}]${ago ? ` · ${ago}` : ""}`);
+      const affStr = Number.isFinite(Number(p.affinity)) ? ` · 好感 ${p.affinity}` : "";
+      const aliasStr = p.alias ? ` · 别称：${p.alias}` : "";
+      lines.push(`· ${p.nickname || p.user_id} (${p.user_id}) [${p.relationship || "未标注"}]${aliasStr}${affStr}${ago ? ` · ${ago}` : ""}`);
       lines.push(`  印象：${p.impression || "暂无"}`);
+      if (isOwner && Array.isArray(p.scopedFields) && p.scopedFields.length > 0) {
+        const scopedPreview = p.scopedFields
+          .filter((f) => String(f?.value || "").trim())
+          .slice(0, 6)
+          .map((f) => `${f.scope}/${f.field}=${String(f.value).trim()}`)
+          .join("；");
+        if (scopedPreview) lines.push(`  分群档案：${scopedPreview}`);
+      }
     }
-    lines.push("💡 删除重学：/档案 删 <QQ号>");
+    if (isOwner) lines.push("💡 删除重学：/档案 删 <QQ号>");
     return lines.join("\n");
   }
 
@@ -921,6 +1264,8 @@ export function createGatewayReports(ctx) {
     isPatternRunning,
     buildServicesStatusReport,
     restartAllowedService,
+    buildSillyTavernStatusReport,
+    controlSillyTavern,
     formatProfileReport,
   };
 }

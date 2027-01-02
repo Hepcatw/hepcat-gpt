@@ -23,6 +23,7 @@ export const OPENAI_CHAT_FUNCTION_TOOLS = [
   {
     type: "function",
     name: "generate_image",
+    strict: false,
     description:
       "Generate a new image or edit/remix reference image(s) from the current message or quoted message, then queue it to be sent to QQ. Use when the user asks to draw, generate, photoshop, edit an image, or make a meme.",
     parameters: {
@@ -36,7 +37,7 @@ export const OPENAI_CHAT_FUNCTION_TOOLS = [
         use_reference_images: {
           type: "boolean",
           description:
-            "Set true to edit/remix the image(s) attached in the current turn or quoted message. Set false for pure text-to-image.",
+            "Set true ONLY when explicitly editing or remixing image(s) attached in the current turn or quoted message. Leave false or omit for pure text-to-image generation.",
         },
         quality: {
           type: "string",
@@ -59,6 +60,7 @@ export const OPENAI_CHAT_FUNCTION_TOOLS = [
   {
     type: "function",
     name: "send_voice_message",
+    strict: false,
     description:
       "Synthesize a spoken QQ voice message (PTT audio bubble) with controllable tone, emotion, accent, and style, then queue it to send to QQ. Use when the user asks you to speak, send a voice note, voice-act, or do audio comedy.",
     parameters: {
@@ -178,7 +180,13 @@ export async function generateOpenAiImage({
     })
     .slice(0, 3);
 
-  const shouldEdit = validRefs.length > 0 && useReferenceImages !== false;
+  if (useReferenceImages !== undefined && useReferenceImages !== null && typeof useReferenceImages !== "boolean") {
+    throw new Error("use_reference_images 必须为布尔值 true 或 false");
+  }
+  if (useReferenceImages === true && validRefs.length === 0) {
+    throw new Error("当前消息或引用消息中没有可用的参考图片，无法执行改图（use_reference_images=true）");
+  }
+  const shouldEdit = validRefs.length > 0 && useReferenceImages === true;
 
   let res;
   if (shouldEdit) {
@@ -280,9 +288,10 @@ export async function synthesizeOpenAiSpeech({
   const cleanInstructions = String(instructions || "").trim().slice(0, 300);
 
   let usedModel = DEFAULT_TTS_MODEL;
+  let usedVoice = chosenVoice;
   let payload = {
     model: usedModel,
-    voice: chosenVoice,
+    voice: usedVoice,
     input: clippedText,
     response_format: "mp3",
     ...(cleanInstructions ? { instructions: cleanInstructions } : {}),
@@ -304,6 +313,7 @@ export async function synthesizeOpenAiSpeech({
       ? chosenVoice
       : "echo";
     usedModel = "tts-1";
+    usedVoice = legacyVoice;
     res = await fetch(`${baseUrl}/audio/speech`, {
       method: "POST",
       headers: {
@@ -312,7 +322,7 @@ export async function synthesizeOpenAiSpeech({
       },
       body: JSON.stringify({
         model: usedModel,
-        voice: legacyVoice,
+        voice: usedVoice,
         input: clippedText,
         response_format: "mp3",
       }),
@@ -366,7 +376,7 @@ export async function synthesizeOpenAiSpeech({
   return {
     filePath,
     model: usedModel,
-    voice: chosenVoice,
+    voice: usedVoice,
     text: clippedText,
     instructions: cleanInstructions,
     bytes: audioBuf.length,

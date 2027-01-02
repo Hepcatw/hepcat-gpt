@@ -1,5 +1,29 @@
 # 更新日志
 
+## v3.0.0 · 与 hepcat-bot 统一 Memory v5 架构：原生 Function Calling 查库、彻底去向量瘦身与可视化检索日志
+
+### 记忆系统重构与 OpenAI 原生工具接入
+
+- **进程内 4 个原生 `function_call` 记忆工具**：将 `memory_query_person`（人物画像/分群档案字段/关系/代表发言）、`memory_query_by_date`（紧凑高密度时间线抽样，自动跳过纯媒体水话并支持过滤其他 Bot 噪音 `memoryOtherBotIds`）、`memory_query_event`（FTS5 事件与日期双向检索）与 `memory_query_evidence`（记忆与原始聊天上下文核证）直接接入进程内 `memoryToolBridge`（零子进程、零本地端口，单次 `6000 B` 硬预算与多轮查询后末轮自动总结）。
+- **Layer 2 单人私聊极薄线索与全生命周期溯源**：为杜绝公共群聊共享会话串台，公共群聊严格仅做 Shadow 追踪不注入，仅在合规单人私聊命中高相关近期事件、已知主题或同作用域沟通偏好时注入不超过 140 字的 `[SPEAKER_HINT]`（24 小时曝光冷却，零 `touchMemories` 自膨胀）；内置 `valid_until` 到期归档、`revocation_fence` 撤回栅栏与 `memory_source_refs` 原始对话溯源，平滑兼容旧库自动迁移。
+- **跨发言打包云端事实审核与 4 人合批 Wiki**：快速模型统一承载云端事实审核（单批跨发言合并最多 12 条候选并去重证据块，审核遇 `status === "incomplete"` 截断严格 fail-closed）；人物 Wiki 支持 4 人合批客观合成与 `wiki_reject:v1` 拒稿摘要防无效重试；人物关系三元组强制绑定会话作用域与原文证据锚点。
+- **无向量规则周度审计（Vectorless Weekly Audit）**：每周日凌晨自动执行纯规则无向量候选筛查（重复事实簇合并、子句冗余折叠、空话清理、同人物冲突核查），严格保护永久记忆（`T0`）。
+
+### 彻底去冗余、零正则状态机、权限隔离与专属体验加固
+
+- **物理移除全部前 V5 退役旧栈**：删除未使用的 `acp-client.mjs` 以及旧向量检索、重排器、本地 4B 校验器、余弦联想图、群公共 Wiki 等 14 个退役生产文件；新增幂等 V6 数据库清理迁移（`v6_plan_b_cleanup`）清理退役表与触发器；`ml-daemon.mjs` 精简为仅按需托管 13 MB `debouncer-small`（按数据目录哈希隔离 Socket，20 分钟空闲自动退出）。
+- **零正则代码段扫描与结构化协议处理**：新增纯字符状态机 `shared/code-spans.mjs` 统一剥离代码外协议标签（代码块内示例零误伤）；显式记忆与管理指令统一收敛为直接读取 OneBot 结构化消息段的首行斜杠指令（`/记住`、`/忘掉`、`/不记我`、`/恢复记忆`）；上游瞬态错误全部改为纯结构化错误信封/HTTP 状态码判定。
+- **用量核算、偷图动图抽帧与会话状态修复**：全链路保留 OpenAI Reasoning `thoughtTokens` 明细且不重复计入 `totalTokens`，取消回合时保留已完成轮次累计用量；修复无状态私聊第 2 轮起 `[SPEAKER_HINT]` 发言人标识；修复 `/收图` 标签目录、GIF 动图 `ffprobe` 多帧抽样、MD5 标签集合合并与配置并发锁。
+- **可视化检索日志、全员实用指令与隐私边界**：新增 8092 面板「检索/日志」可视化追踪与撤回/遗忘级联擦除；向已授权会话全员开放常用斜杠指令，同时将 `/余额`、`/token 清空` 与运维管理锁定主人专属，严格隔离非主人 `/token` 与 `/档案` 的跨群昵称隐私。
+
+### 从 v2.1.0 升级
+
+1. 停止正在运行的网关与 Web 控制台进程，完整备份 `HEPCAT_DATA_DIR`（`qq-bot.sqlite` 与 `bot-config.json`）。
+2. 拉取 `v3.0.0` 代码（`git fetch --tags --force && git checkout v3.0.0`），保留原 `HEPCAT_DATA_DIR` 与启动脚本配置。
+3. 启动网关与面板，SQLite 将在首次打开时自动幂等执行 Memory v5 与 V6 退役表清理迁移，原有长期记忆、人物档案、关系、表情包库与聊天账本无损保留。
+
+[查看完整差异](https://github.com/Hepcatw/hepcat-gpt/compare/v2.1.0...v3.0.0)
+
 ## v2.1.0 · Responses 会话轮换与人物 Wiki
 
 ### 会话与工具

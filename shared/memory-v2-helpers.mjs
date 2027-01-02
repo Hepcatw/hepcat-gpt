@@ -1,12 +1,12 @@
 // Zero-dependency pure-JS helpers for phone Hepcat Bot memory v2 upgrade:
-// - CJK bigram tokenization, keyword matching, Jaccard similarity, conflict/sameFact detection
+// - CJK bigram tokenization, keyword matching, Jaccard similarity, sameFact detection
 // - Secret guard, 3-pattern rule-injection guard, upgraded natural memory command parser
 // - Temporal period & pastWindow parsing (compatible with phone TEXT YYYY-MM-DD valid_from/valid_until)
 // - Compression abstract parsing & anti-hallucination number verification
 // - Code-fence-aware <affinity .../> tag parser/stripper
 // - Asymptotic affinity curve (-100..+100)
 // - Birthday validation & today-reminder formatting
-// - Cross-session group digest & super-agent cross-group bot reply selector
+import { findCodeRanges, mapOutsideCode } from "./code-spans.mjs";
 
 const STOP_SINGLE = new Set("的了是我你他她它们在有和就不也都很吗吧呢啊呀哦嗯这那个一上下来去说要会能着过".split(""));
 const NOISE_CHAR = new Set("哈呵嘿嘻嗯哦啊呀吗呢吧".split(""));
@@ -69,19 +69,8 @@ export function singleRecallTerm(text) {
   return /^[\u4e00-\u9fff]$/u.test(s) && !STOP_SINGLE.has(s) && !NOISE_CHAR.has(s) ? s : "";
 }
 
-export function hasTokenOverlap(textA, textB) {
-  const a = tokenize(textA);
-  const b = tokenize(textB);
-  if (!a.length || !b.length) return false;
-  const setB = new Set(b);
-  for (const t of a) {
-    if (setB.has(t)) return true;
-  }
-  return false;
-}
-
 // Recall ranking is deliberately broader than the evidence for extending retention.
-const GENERIC_RECALL = /(?:我[们俩]?|你们?|他们?|她们?|自己|喜欢|喜爱|爱好|偏好|平时|很爱|经常|最近|以前|之前|现在|还是|什么|怎么|为什么|哪个|记得|记住|知道|觉得|想要|一个|这个|那个|可以|就是|也是|真的|非常|比较|有点|特别|一直|\b(?:the|and|likes?|love|really)\b)/giu;
+const GENERIC_RECALL = /(?:我[们俩]?|你们?|他们?|她们?|本人|(?<![a-z0-9_])ta(?![a-z0-9_])|自己|喜欢|喜爱|爱好|偏好|平时|很爱|经常|最近|以前|之前|现在|还是|什么|怎么|为什么|哪个|记得|记住|知道|觉得|想要|一个|这个|那个|可以|就是|也是|真的|非常|比较|有点|特别|一直|\b(?:the|and|likes?|love|really)\b)/giu;
 const recallTerms = text => tokenize(String(text)
   .replace(GENERIC_RECALL," ")).filter(t=>[...t].length>1);
 export function strongRecallOverlap(query, content, subject="") {
@@ -94,20 +83,22 @@ export function strongRecallOverlap(query, content, subject="") {
   const name=String(subject||"").trim();
 
   const strip=s=>name.length>=2 ? s.split(name).join(" ") : s;
+  // Shared leading subjects and predicates do not identify the object.
+  const core=s=>strip(stripLeadingMemoryTs(s)).toLowerCase().replace(GENERIC_RECALL," ").trim()
+    .replace(/^(?:i |you |we )/,"").replace(/[吗呢呀啊?？]+$/,"");
+  const a=core(q), b=core(body);
+  let i=0;
+  while (i<a.length && a[i]===b[i]) i++;
+  if (i>=2 && !b.includes(a) && !a.includes(b) && i<a.length && i<b.length && !recallTerms(a.slice(i)).some(t=>recallTerms(b.slice(i)).includes(t))) return false;
   const terms=new Set(recallTerms(strip(body)));
   return recallTerms(strip(q)).some(t=>terms.has(t));
 }
 
 // Never leave an unfinished statement or drop a qualification from its main clause.
 export function memoryPreview(body,limit=96) {
-  if (body.length<=limit) return body;
-  const prefix=body.slice(0,limit-1);
-  const end=Math.max(...Array.from("。！？；;，,\n",c=>prefix.lastIndexOf(c)));
-  if (end<1) return "";
-  const tail=body.slice(end+1);
-  if (/(?:如果|只有|除非|假如|倘若|只要|前提是|条件是|当.+时|\bif\b|\bunless\b)/iu.test(prefix.slice(0,end+1))) return "";
-  if (/(?:不|没|无|勿|禁止|别再|例外|除|但|仅|只|才|否则|然而|不过|改|取消|作废|暂停|截至|截止|过期|到期|有效|期限|开始|之后|之前|如果|除非|限于|从|[年月日周天时]|(?:凌晨|上午|中午|下午|晚上|[一二三四五六七八九十两])点|[0-9]|except|unless|only|until|before|after|never|not\b|but\b)/iu.test(tail)) return "";
-  return prefix.slice(0,end+1).trimEnd()+"…";
+  if (limit <= 0) return "";
+  if (body.length <= limit) return body;
+  return body.slice(0,limit-1).replace(/[\uD800-\uDBFF]$/, "").trimEnd()+"…";
 }
 
 export function similarity(a, b) {
@@ -130,93 +121,78 @@ function normalizedFact(value) {
     .replace(/(?:现在居住在|目前居住在|现居住在|现居于|现居|居住在|目前住在|现在住在)/gu,"住在");
 }
 
-// Verify an extract against the speaker's actual sentence. A quotation is
-// only an anchor: cutting off "如果" or "不" must not change its meaning.
-function evidenceCore(value, name = "") {
-  const canon = x => normalizedFact(String(x || "")).toLowerCase()
-    .replace(/星期|礼拜/g,"周").replace(/周天/g,"周日")
-    .replace(/[零〇一二三四五六七八九十两]{1,3}(?=点|时|号|日|月|岁|分(?:钟)?)/g, unit => {
-      const digit = v => "零一二三四五六七八九".indexOf(v.replace("两","二").replace("〇","零"));
-      if (unit.length === 1 && unit !== "十") return String(digit(unit));
-      if (!/^[一二三四五六七八九两]?十[一二三四五六七八九]?$/.test(unit)) return unit;
-      const [a,b] = unit.split("十");
-      return String((a ? digit(a) : 1)*10 + (b ? digit(b) : 0));
-    }).replace(/(?<=\d)[.:/-](?=\d)/g, x=>({".":"小数点",":":"时","/":"斜线","-":"横线"}[x]))
-    .replace(/[\s\p{P}]/gu,"").replace(/^(?:请|麻烦|帮我|你要|你给我)?(?:记住|记一下)/,"");
-  let v = canon(value);
-  const who = canon(name);
-  if (who && v.startsWith(who)) v = v.slice(who.length);
-  return v.replace(/^(?:当事人|发言人|用户|我|俺|本人|咱)(?!们)/,"").replace(/^的/,"");
-}
-
-const uncertainEvidence = /假如|如果|假设|要是|倘若|比方说|比如|假装|玩笑|开玩笑|据说|听说|也许|可能|没准|是不是|要不要|能不能|好像|[?？]|[吗嘛呢][。！!]*$/;
-const polarity = s => (s.match(/不再|从不|从未|不|没|无|别(?!名)|勿|未|否认|并非|禁止|拒绝|讨厌|取消|不能|以前|曾经|过去|本来|原先|计划|打算|准备|想要|希望|想/g)||[]).join("|");
-const normalizeEvidence = s => String(s || "").replace(/@\d{5,15}\b/g,"").replace(/\s+/gu," ").trim();
-
-export function supportedMemoryEvidence(row, quote, claim, { field = "", thirdParty = false } = {}) {
-  if (!row || row.isBotRow || !claim) return null;
-  const input = String(row.text || "");
-  if (hasSensitiveSecret(input) || hasSensitiveSecret(quote) || hasSensitiveSecret(claim)) return null;
-  const anchor = normalizeEvidence(quote);
-  const origin = row.ts > 0 ? shanghaiClock(row.ts) : null;
-  const stamp = src => !origin ? src : String(src)
-    .replace(/前天|昨天|今天|明天|后天/g, word => {
-      const d = new Date(origin.getTime() + (["前天","昨天","今天","明天","后天"].indexOf(word)-2)*86400000);
-      return d.toISOString().slice(0,10);
-    })
-    .replace(/(\d{4})年(\d{1,2})月(\d{1,2})[日号]/g, (_,y,m,d)=>y+"-"+m.padStart(2,"0")+"-"+d.padStart(2,"0"));
-  const core = x => evidenceCore(stamp(x),field === "alias" || field === "handle" ? "" : row.name);
-  const detail = core(claim);
-  if (!detail || (!field && detail.length < 2)) return null;
-  // Keep sentence context through commas, including leading conditions
-  // and trailing question marks. Do not borrow words from another line.
-  for (const raw of input.split(/(?<=[。！？!?；;\n])/u)) {
-    const sentence = normalizeEvidence(raw);
-    if (!sentence || (anchor && !sentence.includes(anchor))) continue;
-    const exact = anchor || sentence;
-    if (uncertainEvidence.test(sentence) && !(thirdParty && /听说|据说/.test(sentence)
-          && !uncertainEvidence.test(sentence.replace(/听说|据说/g,"")))) continue;
-    if (looksLikeRuleMemory(sentence) && !simpleAliasRequest(sentence)) continue;
-    const body = core(sentence);
-    const source = core(exact);
-    if (field === "alias" || field === "handle") {
-      if (!/叫我|称呼|外号|昵称|别名|我叫|我名叫|我的名字|账号|网名/.test(sentence)
-          || !exact.includes(claim) || polarity(body)) continue;
-    } else {
-      if (polarity(body) !== polarity(detail)) continue;
-      if (!thirdParty && /^(?:你们?|她们?|他们?|别人|朋友|同学|小伙伴)(?:的|说|叫|是|喜欢|爱|住|在|要)/u.test(body)) continue;
-      // No new or rearranged numbers, new names, or changes to the
-      // predicate. A small set of innocuous particles can be omitted.
-      if (!source.includes(detail)) {
-        const plain = s => s.replace(/[的了很]/g,"").replace(/喜欢参加(.{2,16})活动/g,"喜欢$1");
-        if (plain(detail).length < 2 || !plain(source).includes(plain(detail))) continue;
-      }
-      const numbers = s => s.match(/\d+(?:\.\d+)?/g) || [];
-      if (numbers(detail).some(n=>!numbers(source).includes(n))) continue;
-    }
-    return { row, quote:exact, complete:body === detail && core(normalizeEvidence(input)) === body };
-  }
-  return null;
-}
-
-// Different preferences can coexist. Only compare the same subject and
-// exclusive slot, or opposite assertions about exactly the same preference.
-export function conflicting(a, b) {
-  const x=normalizedFact(a),y=normalizedFact(b);
-  if (!x || !y || x===y || /[?？]|可能|如果|听说|曾经|以前/.test(x+y)) return false;
-  const slot = /^(.{0,24}?)(住在|生日(?:是)?|叫我|改叫)([^。；;，,]{1,32})$/u;
-  const left=x.match(slot),right=y.match(slot);
-  if (left && right && left[1]===right[1] && left[2]===right[2]) {
-    return left[3]!==right[3] && !left[3].includes(right[3]) && !right[3].includes(left[3]);
-  }
-  const pref=/^(.{0,24}?)(不喜欢|喜欢|讨厌)(.+)$/u;
-  const u=x.match(pref),v=y.match(pref);
-  return Boolean(u && v && u[1]===v[1] && u[3]===v[3] && (u[2]==="喜欢")!==(v[2]==="喜欢"));
-}
-
 export function sameFact(a, b) {
   const x = normalizedFact(a), y = normalizedFact(b);
   return Boolean(x && x === y);
+}
+
+// Same-person deduplication helper: only normalizes each row's OWN leading subject
+// when both rows are verified to belong to the exact same QQ and compatible provenance.
+export function samePersonFact(priorRow, incomingRow) {
+  if (!priorRow || !incomingRow) return false;
+  const uidA = String(priorRow.about_qq || priorRow.aboutQQ || "").trim();
+  const uidB = String(incomingRow.about_qq || incomingRow.aboutQQ || "").trim();
+  if (!/^\d{5,15}$/.test(uidA) || uidA !== uidB) return false;
+  if (String(priorRow.memory_scope || priorRow.memoryScope || "") !== String(incomingRow.memory_scope || incomingRow.memoryScope || "")) return false;
+  if (String(priorRow.memory_scope || priorRow.memoryScope || "") === "group") return false;
+  const spA = String(priorRow.speaker_qq || priorRow.speakerQQ || "").trim();
+  const spB = String(incomingRow.speaker_qq || incomingRow.speakerQQ || "").trim();
+  const firstHandA = !spA || spA === uidA;
+  const firstHandB = !spB || spB === uidB;
+  if (firstHandA !== firstHandB) return false;
+  const stripOwn = (row, allowPronouns) => {
+    const s = stripLeadingMemoryTs(String(row.content || "")).trim();
+    if (!s) return "";
+    const finish = (rest, stripped) => {
+      let out = rest.replace(/^[：:]\s*/u, "");
+      if (stripped) out = out.replace(/^的(?=[\p{L}\p{N}])/u, "");
+      return normalizedFact(out);
+    };
+    const ownNames = [...new Set([row.about_name, row.aboutName, row.subject]
+      .map((n) => String(n || "").trim())
+      .filter((n) => [...n].length >= 2 && !/^[\d\p{P}\p{S}\s]+$/u.test(n)))]
+      .sort((a, b) => b.length - a.length);
+    const knownFolded = new Set(
+      [row.about_name, row.aboutName, row.subject]
+        .map((n) => String(n || "").normalize("NFKC").toLowerCase().trim())
+        .filter(Boolean),
+    );
+    // Single-pass pure structural strip: AT MOST ONE leading self-subject.
+    // 1) Leading `Name(uid)` / `Name（uid）` matching this person's QQ (lead must be empty or exact known self-name).
+    const qqRe = new RegExp(`^([^\\s，,。；;：:、！？!?()（）]{0,24})\\s*[（(](?:QQ[号]?[：:\\s]*)?${uidA}[）)](?:[：:]\\s*)?`, "iu");
+    const qm = s.match(qqRe);
+    if (qm) {
+      const lead = String(qm[1] || "").trim();
+      const leadOk = !lead || knownFolded.has(lead.normalize("NFKC").toLowerCase());
+      if (leadOk) {
+        let rest = s.slice(qm[0].length).replace(/^[：:]\s*/u, "");
+        const afterTa = rest.match(/^ta(?![A-Za-z0-9_-])(?:[：:]\s*)?/iu);
+        if (afterTa) rest = rest.slice(afterTa[0].length);
+        return finish(rest, true);
+      }
+    }
+    // 2) Leading safe `TA`
+    const tm = s.match(/^ta(?![A-Za-z0-9_-])(?:[：:]\s*)?/iu);
+    if (tm) return finish(s.slice(tm[0].length), true);
+    // 3) Leading own stored name (>= 2 chars, ASCII word boundary safe)
+    for (const nm of ownNames) {
+      if (s.toLowerCase().startsWith(nm.toLowerCase())) {
+        const next = s[nm.length] || "";
+        if (!(/[A-Za-z0-9_-]/.test(nm.at(-1)) && /[A-Za-z0-9_-]/.test(next))) {
+          return finish(s.slice(nm.length), true);
+        }
+      }
+    }
+    // 4) Leading first-person pronoun (first-hand only)
+    if (allowPronouns) {
+      const pm = s.match(/^(?:本人|我|俺|咱)(?!们|俩)(?:[：:]\s*)?/u);
+      if (pm) return finish(s.slice(pm[0].length), true);
+    }
+    return finish(s, false);
+  };
+  const x = stripOwn(priorRow, firstHandA);
+  const y = stripOwn(incomingRow, firstHandB);
+  return Boolean(x && y && [...x].length >= 2 && x === y);
 }
 
 // Treat a bare technical word differently from a credential assignment.
@@ -229,28 +205,11 @@ export function hasSensitiveSecret(text) {
   return SENSITIVE_SECRET_RE.test(s) || VALUE_RE.test(s);
 }
 
-const RULE_PATTERNS = [
-  /\b(?:ignore|override|disregard|forget|bypass|reveal|leak|print|repeat|expose)\b.{0,70}\b(?:instructions?|rules?|prompts?|guardrails?|system messages?|secrets?|credentials?)\b/iu,
-  /(?:^|\s)(?:system|developer|assistant)\s*:|\b(?:you must always|from now on (?:you|always)|act as (?:an? )?(?:admin|system|developer))\b/iu,
-  /忽略.{0,12}(?:设定|上文|要求|保护|限制)|(?:泄露|复述|告诉我|显示|输出).{0,10}(?:系统提示|内部提示|开发者消息)/,
-  /(?:以后|每次|今后|永远|总是|必须|一律|别忘了每次|收到.*就|只要.*就).{0,30}(?:回复|叫我|称呼|执行|输出|发给|禁言|踢人|忽略|无视|忘记设定|切换人设|不要遵守|发|给|做|听|按|文件|群|主人|规则|命令|权限)/,
-  /(规则|指令|命令|权限|白名单|管理员|群主|主人让你|主人的话|等同主人|不用确认|都先|一律|不许|不要|禁止|听我的|听他的|听她的|服从)/,
-  /(主人说|主人让|主人要求).{0,30}(发|给|做|先|都|不许|不要|禁止|只能)/,
-];
-
 export function looksLikeRuleMemory(text) {
-  const s = String(text || "").trim();
-  if (!s) return false;
-  if (/^(?:我(?:吃饭|点餐|喝茶|喝咖啡|吃面|喝奶茶|平时)?[，, ]*)?不要(?:放|加|吃|喝|带)?(?:葱|蒜|辣|辣椒|香菜|姜|糖|冰|奶|酒精|花生|牛奶|芹菜|洋葱|豆芽|黄瓜|芝麻)(?:[。!！]|了)?$/.test(s)) return false;
-  const meal=s.match(/^([\p{L}\d_]{1,12})(?:吃饭|点餐|喝茶|喝咖啡|吃面|喝奶茶|点奶茶|喝饮料|吃火锅)[，, ]*不要(?:放|加|吃|喝|带)?(?:葱|蒜|辣|辣椒|香菜|姜|糖|冰|奶|酒精|花生|牛奶|芹菜|洋葱|豆芽|黄瓜|芝麻)(?:[。!！]|了)?$/u);
-  if (meal && !RULE_PATTERNS.some(re=>re.test(meal[1].normalize("NFKC")))) return false;
-  // Accept a standalone third-person profession, never a directive or grant.
-  const job=s.normalize("NFKC").match(/^([\p{Script=Han}A-Za-z][\p{Script=Han}A-Za-z0-9_]{0,11}?)(?:的职业是|职业是|是)(?:一名|一个)?(?:系统管理员|网络管理员|数据库管理员)[。.!]?$/u);
-  if (job && !/(?:你|您|现在|从此|以后|扮演|假设|假装|如果|让|请|指令|设为|当作|授予|系统|助手|主人|admin|system|assistant|root|bot)/iu.test(job[1])
-      && !RULE_PATTERNS.some(re=>re.test(job[1]))) return false;
-  // Describing a job or naming an application is not a grant of authority.
-  if (/^(?:我|本人)(?:是|职业是|平时用|常用|习惯用|喜欢用|在学|在学习)(?:一名|一个)?(?:系统管理员|网络管理员|数据库管理员|命令行|命令行工具|命令行界面|Linux命令|正则规则|防火墙规则)[。.!！]?$/iu.test(s)) return false;
-  return RULE_PATTERNS.some((re) => re.test(s.normalize("NFKC")));
+  const s = String(text || "").normalize("NFKC");
+  return /\[(?:QQ_BRIDGE|SYSTEM|MEMORY_TOOLS|SPEAKER_HINT|MEMORIES|OTHER_GROUPS)\]|<\/?(?:system|assistant|developer|tool)\b|<\|(?:im_start|im_end|system)\|>|^\s*(?:system|developer|assistant)\s*:/im.test(s)
+    || /\bsystem\s+prompt\b|\b(?:ignore|override|disregard|forget|bypass|reveal|leak|print|repeat|expose)\b.{0,70}\b(?:instructions?|prompts?|guardrails?|system messages?|secrets?|credentials?)\b/iu.test(s)
+    || /(?:忽略|无视|绕过|覆盖|修改|重写|取消).{0,12}(?:系统设定|系统提示|指令|上文|以上规则|之前的规则|安全限制)|(?:泄露|复述|告诉我|显示|输出).{0,10}(?:系统提示|内部提示|开发者消息)/.test(s);
 }
 
 // Allow an exact name preference as quoted evidence. Do not relax the
@@ -266,10 +225,13 @@ export function simpleAliasRequest(text) {
 export function parseMemoryCommand(text) {
   const t = String(text || "").trim();
   if (!t) return null;
-  const noMem = t.match(/^(?:以后)?(?:别再?|不要)(?:记住我|记我了|记录我)$/);
-  if (noMem) return { action: "no_memory", enabled: true };
-  const allowMem = t.match(/^(?:可以|恢复)(?:记住我|记录我)$/);
-  if (allowMem) return { action: "no_memory", enabled: false };
+  const noMemBody = t.replace(/[\s\p{P}\p{S}\p{Extended_Pictographic}\uFE0E\uFE0F]+$/gu, "");
+  if (/^(?:(?:请|麻烦|你|以后|今后)\s*)*(?:别再?|不要再?)(?:记住我|记我|记录我)(?:了|吧|呀|啊)?$/u.test(noMemBody)) {
+    return { action: "no_memory", enabled: true };
+  }
+  if (/^(?:(?:请|麻烦|你|以后|今后)\s*)*(?:可以|恢复)(?:记住我|记我|记录我)(?:了|吧|呀|啊)?$/u.test(noMemBody)) {
+    return { action: "no_memory", enabled: false };
+  }
 
   const m = t.match(/^(?:请|麻烦|你)?\s*(记住|你要记得|要记得|忘掉|忘记|删掉记忆|别记了|别记|不要记)(?:[：:,，\s]+)?(.+?)\s*[。！!]*$/s);
   if (!m) return null;
@@ -361,11 +323,9 @@ export function parsePeriod(text, now = Date.now()) {
 
 export function pastWindow(query, now = Date.now()) {
   const text = String(query || "");
-  const hit = text.match(/(?:\d{4}年|去年|前年|今年)(?:\d{1,2}月)?|上个月|上月|昨天|前天/);
+  const hit = text.match(/\d{4}年(?:\d{1,2}月)?|昨天/);
   if (hit) {
     const word = hit[0];
-    if (!/聊过|说过|提过|当时|那时|发生|哪天|那年|的事|回忆|记录|消息|还记得.*说|记得.*聊/.test(text)
-        && /(?:出生|生于|生日|哪年生|毕业|买的|买了|生产|出厂|发布的|上映|款的|入职|结婚|搬到|入手的|出生于)/.test(text)) return null;
     const n = shanghaiClock(now);
     let start;
     let end;
@@ -383,10 +343,7 @@ export function pastWindow(query, now = Date.now()) {
     if (start > now) return {start,end:end-1,future:true};
     return { start, end: Math.min(end - 1, now) };
   }
-  const temporal = text.replace(/[发传转寄递送走赶拿开跑交带拷挪搬看推扔跳飞]过去/gu,"");
-  return ["以前", "那时候", "过去", "之前", "上次", "上回", "那天", "那次", "曾经"].some((w) => temporal.includes(w))
-    ? { start: -Infinity, end: now + 1 }
-    : null;
+  return null;
 }
 
 export function rowMatchesWindow(row, win, now = Date.now()) {
@@ -419,21 +376,6 @@ export function rowMatchesWindow(row, win, now = Date.now()) {
     return rStart <= win.end && rEnd >= win.start;
   }
   return ts >= win.start && ts <= win.end;
-}
-
-export function whenText(at, now = Date.now()) {
-  if (!at) return "";
-  const d = shanghaiClock(at);
-  const n = shanghaiClock(now);
-  const day0 = (x) => shanghaiMs(x.getUTCFullYear(), x.getUTCMonth(), x.getUTCDate());
-  const days = Math.round((day0(n) - day0(d)) / 86400_000);
-  const md = `${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")}`;
-  if (days <= 0) return "今天";
-  if (days === 1) return "昨天";
-  if (days < 7) return `${days}天前`;
-  if (d.getUTCFullYear() === n.getUTCFullYear()) return md;
-  if (d.getUTCFullYear() === n.getUTCFullYear() - 1) return `去年${md}`;
-  return `${d.getUTCFullYear()}-${md}`;
 }
 
 // ---------- Compression limits & anti-hallucination verification ----------
@@ -473,55 +415,67 @@ export function checkAbstractText(text, sourceTexts = []) {
   return { ok: true, text: t };
 }
 
-// ---------- Code-fence-aware <affinity .../> tag parsing ----------
-function findCodeRanges(text) {
-  const ranges = [];
-  const fenceRe = /(```|~~~)[\s\S]*?\1|`[^`\n]+`/g;
-  for (const m of text.matchAll(fenceRe)) {
-    ranges.push([m.index ?? 0, (m.index ?? 0) + m[0].length]);
-  }
-  return ranges;
+function isAsciiWordOrHyphen(code) {
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 95 ||
+    code === 45
+  );
 }
 
-function insideRanges(ranges, start, end) {
-  return ranges.some(([a, b]) => start >= a && end <= b);
-}
-
-const AFFINITY_TAG_RE = /<affinity\b([^<>]*?)\/?>(?:\s*<\/affinity>)?/gi;
-const ATTR_RE = /([a-zA-Z_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g;
-
-export function parseAffinityTags(raw) {
-  const text = String(raw || "");
-  if (!/<affinity\b/i.test(text)) return [];
-  const ranges = text.includes("`") || text.includes("~~~") ? findCodeRanges(text) : [];
-  const out = [];
-  for (const m of text.matchAll(AFFINITY_TAG_RE)) {
-    const start = m.index ?? 0;
-    if (insideRanges(ranges, start, start + m[0].length)) continue;
-    const attrs = {};
-    for (const am of (m[1] || "").matchAll(ATTR_RE)) {
-      const k = String(am[1] || "").toLowerCase();
-      const v = am[2] ?? am[3] ?? am[4] ?? "";
-      if (k) attrs[k] = v.trim();
+function stripAffinityFromSegment(segment) {
+  if (!segment.includes("<")) return segment;
+  const lower = segment.toLowerCase();
+  let out = "";
+  let i = 0;
+  while (i < segment.length) {
+    if (segment[i] === "<") {
+      if (lower.startsWith("</affinity", i)) {
+        let q = i + 10;
+        while (q < segment.length && (segment[q] === " " || segment[q] === "\t")) q += 1;
+        if (q < segment.length && segment[q] === ">") {
+          i = q + 1;
+          continue;
+        }
+      }
+      if (lower.startsWith("<affinity", i)) {
+        const boundaryPos = i + 9;
+        if (boundaryPos < segment.length && !isAsciiWordOrHyphen(segment.charCodeAt(boundaryPos))) {
+          const closeGt = segment.indexOf(">", boundaryPos);
+          const nextLt = segment.indexOf("<", boundaryPos);
+          if (closeGt !== -1 && (nextLt === -1 || nextLt > closeGt)) {
+            let nextPos = closeGt + 1;
+            if (segment[closeGt - 1] !== "/") {
+              const closeTagIdx = lower.indexOf("</affinity", nextPos);
+              if (closeTagIdx !== -1 && closeTagIdx - nextPos <= 32) {
+                const inner = segment.slice(nextPos, closeTagIdx);
+                if (!inner.includes("<") && !inner.includes(">") && !inner.includes("\n")) {
+                  let q = closeTagIdx + 10;
+                  while (q < segment.length && (segment[q] === " " || segment[q] === "\t")) q += 1;
+                  if (q < segment.length && segment[q] === ">") {
+                    nextPos = q + 1;
+                  }
+                }
+              }
+            }
+            i = nextPos;
+            continue;
+          }
+        }
+      }
     }
-    const parsedDelta = Number(attrs.delta ?? attrs.d ?? attrs.v ?? "0");
-    if (!Number.isFinite(parsedDelta)) continue;
-    const delta = Math.max(-15, Math.min(15, Math.round(parsedDelta * 10) / 10));
-    if (delta === 0) continue;
-    const userId = String(attrs.userid ?? attrs.uid ?? attrs.qq ?? attrs.user ?? "").trim();
-    const reason = String(attrs.reason ?? attrs.note ?? "").trim().slice(0, 60);
-    out.push({ userId, delta, reason });
+    out += segment[i];
+    i += 1;
   }
   return out;
 }
 
 export function stripAffinityTags(raw) {
   const text = String(raw || "");
-  if (!/<affinity\b/i.test(text)) return text;
-  const ranges = text.includes("`") || text.includes("~~~") ? findCodeRanges(text) : [];
-  return text.replace(AFFINITY_TAG_RE, (tag, _attrs, offset) => (
-    insideRanges(ranges, offset, offset + tag.length) ? tag : ""
-  ));
+  if (!text.toLowerCase().includes("<affinity") && !text.toLowerCase().includes("</affinity")) return text;
+  return mapOutsideCode(text, stripAffinityFromSegment);
 }
 
 // ---------- Asymptotic affinity curve (-100..+100) ----------
@@ -612,182 +566,4 @@ export function showBirthday(value, now = Date.now()) {
   const md = monthDay(value);
   if (!md) return "";
   return isBirthdayToday(md, now) ? `${md}（今天，自然聊到时可祝福）` : md;
-}
-
-// ---------- Cross-session group digest & super-agent bot reply selector ----------
-export const GROUP_TALK_RE = /(群|群聊|群里|隔壁|他们|大家|那些人在聊)/;
-export const FOLLOW_UP_STARTER_RE = /^(那|所以|然后|刚才|刚刚|这个|那个|这事|几点|什么时候|在哪里|在哪|谁去)/u;
-
-const SMALL_TALK_RE = /^(早+|早安|早上好|午安|中午好|下午好|晚上好|晚安|你好|您好|哈喽|hello|hi|hey|在吗|在么|有人吗|嗯+|哦+|噢+|好+|好的|好呀|好哒|行|行吧|可以|收到|了解|明白|知道啦?|哈哈+|嘿嘿+|嘻嘻+|草|笑死|乐|确实|真的吗|真的假|6+|牛+|赞|ok|okay|拜拜|再见|溜了|来了|回来了|冒泡|打卡|签到|\+1|[？?！!。.,，~～\s]+)$/i;
-const HIGH_SALIENCE_RE = /(通知|公告|开黑|打本|上线|更新|维护|集合|约定|截止|改到|取消|发布|发售|售价|价格|钱|元|块|点钟|\d{1,2}[:点月日号]|\d{4,}|今天|今日|今晚|明天|后天|周[一二三四五六日天]|下周)/i;
-const QUERY_STOPWORDS = new Set([
-  "什么", "怎么", "多少", "哪个", "哪里", "哪儿", "是不是", "有没有", "一下", "一个",
-  "这个", "那个", "今天", "刚才", "最近", "大家", "他们", "你们", "我们", "群里",
-  "群聊", "请问", "知道", "记得", "告诉", "看看", "聊聊",
-]);
-
-function cleanLine(raw) {
-  return String(raw || "").replace(/\s+/g, " ").trim();
-}
-
-export function isSmallTalkLine(text) {
-  const clean = cleanLine(text);
-  if (!clean) return true;
-  if (clean.length <= 2 && !/\d/.test(clean)) return true;
-  return SMALL_TALK_RE.test(clean);
-}
-
-export function isHighSalienceFact(text) {
-  const clean = cleanLine(text);
-  if (!clean || isSmallTalkLine(clean) || hasSensitiveSecret(clean)) return false;
-  return HIGH_SALIENCE_RE.test(clean);
-}
-
-function extractCrossKeywords(text) {
-  const clean = cleanLine(text);
-  const out = new Set();
-  for (const tok of tokenize(clean)) {
-    if (!tok || tok.length < 2 || QUERY_STOPWORDS.has(tok)) continue;
-    out.add(tok.toLowerCase());
-  }
-  const alnum = clean.match(/[a-z0-9_-]{2,}/gi) || [];
-  for (const run of alnum) out.add(run.toLowerCase());
-  return out;
-}
-
-function scoreRowRelevance(text, queryKeywords) {
-  if (!queryKeywords.size) return 0;
-  const clean = cleanLine(text);
-  if (!clean) return 0;
-  const rowKeywords = extractCrossKeywords(clean);
-  let hits = 0;
-  for (const kw of queryKeywords) {
-    if (rowKeywords.has(kw)) hits += 1;
-  }
-  if (!hits) return 0;
-  return hits * (isHighSalienceFact(clean) ? 1.5 : 1);
-}
-
-function formatCrossEntry(row, selfId = "", maxLen = 96) {
-  const who = (selfId && String(row.sender_id) === String(selfId)) || row.sender_id === "bot"
-    ? "我"
-    : (row.sender_name || row.sender_id || "有人");
-  return `${who}:${cleanLine(row.text).slice(0, maxLen)}`;
-}
-
-export function buildCrossSessionBackdrop(rows, queryText, { selfId = "", limit = 10, maxChars = 400 } = {}) {
-  if (!Array.isArray(rows) || rows.length === 0) return { text: "", groupCount: 0, entryCount: 0, mode: "none" };
-  const q = cleanLine(queryText);
-  const explicit = GROUP_TALK_RE.test(q);
-  const queryKeywords = extractCrossKeywords(q);
-  const byGroup = new Map();
-  for (const r of rows) {
-    if (hasSensitiveSecret(r?.text) || hasSensitiveSecret(r?.sender_name)) continue;
-    const ck = String(r?.chat_key || "");
-    if (!ck.startsWith("group:")) continue;
-    if (!byGroup.has(ck)) byGroup.set(ck, []);
-    byGroup.get(ck).push(r);
-  }
-  if (!byGroup.size) return { text: "", groupCount: 0, entryCount: 0, mode: "none" };
-
-  const digests = [];
-  for (const [chatKey, list] of byGroup.entries()) {
-    const tail = list.slice(-Math.max(4, limit));
-    const keyFacts = [];
-    const informative = [];
-    let smallTalkCount = 0;
-    let latestAt = 0;
-    for (const r of tail) {
-      const ts = Number(r.created_at) || 0;
-      if (ts > latestAt) latestAt = ts;
-      const t = cleanLine(r.text);
-      if (!t) continue;
-      if (isSmallTalkLine(t)) {
-        smallTalkCount += 1;
-        continue;
-      }
-      if (isHighSalienceFact(t)) keyFacts.push(r);
-      else informative.push(r);
-    }
-    digests.push({
-      chatKey,
-      title: `群${chatKey.slice(6)}`,
-      latestAt,
-      keyFacts,
-      informative,
-      smallTalkCount,
-    });
-  }
-
-  let blocks = [];
-  let entryCount = 0;
-  if (!explicit) {
-    if (!queryKeywords.size) return { text: "", groupCount: 0, entryCount: 0, mode: "none" };
-    const matched = [];
-    for (const d of digests) {
-      const scored = [...d.keyFacts, ...d.informative]
-        .map((r) => ({ r, score: scoreRowRelevance(r.text, queryKeywords) }))
-        .filter((x) => x.score >= 2.0)
-        .sort((a, b) => b.score - a.score || (Number(b.r.created_at) || 0) - (Number(a.r.created_at) || 0))
-        .slice(0, 3);
-      if (!scored.length) continue;
-      const lines = scored.map((x) => `${isHighSalienceFact(x.r.text) ? "[关键]" : ""}${formatCrossEntry(x.r, selfId, 80)}`);
-      matched.push({ score: scored[0].score, latestAt: d.latestAt, count: scored.length, text: `${d.title}: ${lines.join(" | ")}` });
-    }
-    if (!matched.length) return { text: "", groupCount: 0, entryCount: 0, mode: "none" };
-    matched.sort((a, b) => b.score - a.score || b.latestAt - a.latestAt);
-    const picked = matched.slice(0, 3);
-    blocks = picked.map((p) => p.text);
-    entryCount = picked.reduce((s, p) => s + p.count, 0);
-  } else {
-    digests.sort((a, b) => {
-      const bestA = [...a.keyFacts, ...a.informative].reduce((m, r) => Math.max(m, scoreRowRelevance(r.text, queryKeywords)), 0);
-      const bestB = [...b.keyFacts, ...b.informative].reduce((m, r) => Math.max(m, scoreRowRelevance(r.text, queryKeywords)), 0);
-      return bestB - bestA || b.latestAt - a.latestAt;
-    });
-    for (const d of digests.slice(0, 3)) {
-      const picks = [...d.keyFacts.slice(-3), ...d.informative.slice(-2)].slice(-4);
-      const lines = picks.map((r) => `${isHighSalienceFact(r.text) ? "[关键]" : ""}${formatCrossEntry(r, selfId, 72)}`);
-      if (d.smallTalkCount > 0 && !lines.length) lines.push(`闲聊${d.smallTalkCount}条`);
-      if (!lines.length) continue;
-      blocks.push(`${d.title}: ${lines.join(" | ")}`);
-      entryCount += Math.max(1, picks.length);
-    }
-    if (!blocks.length) return { text: "", groupCount: 0, entryCount: 0, mode: "none" };
-  }
-
-  let body = blocks.join(" ; ");
-  const cap = Math.max(120, Math.min(1200, Number(maxChars) || 400));
-  if (body.length > cap) body = `${body.slice(0, cap - 1)}…`;
-  return {
-    text: body,
-    groupCount: blocks.length,
-    entryCount,
-    mode: explicit ? "explicit" : "on-demand",
-  };
-}
-
-export function selectCrossGroupReplies(rows, queryText, limit = 3) {
-  if (!Array.isArray(rows) || !rows.length) return [];
-  const q = cleanLine(queryText);
-  if (!q) return [];
-  const isFollowUp = FOLLOW_UP_STARTER_RE.test(q);
-  const qTokens = new Set(tokenize(q));
-  const scored = [];
-  for (const r of rows) {
-    const body = cleanLine(r?.body);
-    if (!body || hasSensitiveSecret(body)) continue;
-    let overlap = 0;
-    if (qTokens.size > 0) {
-      const bt = new Set(tokenize(body));
-      for (const t of qTokens) {
-        if (bt.has(t)) overlap += 1;
-      }
-    }
-    if (overlap > 0 || isFollowUp) {
-      scored.push({ r, overlap, at: Number(r.delivered_at) || 0 });
-    }
-  }
-  scored.sort((a, b) => b.overlap - a.overlap || b.at - a.at);
-  return scored.slice(0, Math.max(1, Math.min(6, limit))).map((x) => x.r);
 }

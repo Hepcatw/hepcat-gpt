@@ -1,9 +1,8 @@
 // One alarm per committed human turn. An alarm only retires its own session,
 // never creates a new one and never sends anything to OneBot.
-import { isOpenAiBackend, loadConfig } from "../../../shared/config.mjs";
-import { RESPONSE_IDLE_MS } from "../../../shared/conversation-context.mjs";
+import { loadConfig } from "../../../shared/config.mjs";
 import { getChatRevision, getChatSession, retireIdleResponseSession } from "../../../shared/memory.mjs";
-import { responseIdleReason } from "./session-rotation.mjs";
+import { resolveChatIdleMin, resolveChatIdleMs, responseIdleReason } from "./session-rotation.mjs";
 
 export function createIdleRotation({
   liveChatSessions, activeChatRuns, chatQueues, enqueueChat, getChatGen, rotate,
@@ -13,11 +12,11 @@ export function createIdleRotation({
   // After a restart no in-process evidence can be proven. Leave that gap to
   // the scheduled job rather than silently opening an archived API session.
   async function finish(chatKey, existing, cfg, { batchItems, onCommitted } = {}) {
-    const reason = responseIdleReason(chatKey);
+    const reason = responseIdleReason(chatKey, cfg);
     const bot = String(cfg.botQQ || "");
     const id = existing?.conversationId;
-    if (!reason || !bot || !id || !isOpenAiBackend(cfg)
-        || Date.now() - existing.lastActiveAt < RESPONSE_IDLE_MS) return false;
+    const idleMs = resolveChatIdleMs(cfg);
+    if (!reason || !bot || !id || Date.now() - existing.lastActiveAt < idleMs) return false;
     const live = liveChatSessions.get(chatKey);
     const run = activeChatRuns.get(chatKey);
     const sameLive = live?.id === id && live.bot === bot;
@@ -28,39 +27,39 @@ export function createIdleRotation({
       if (sameLive && live.evidenceIds.size && live.revision === getChatRevision(chatKey)
           && validateLive(chatKey, existing, live, cfg)) {
         result = await rotate({
-          chatKey, existing, cfg, reason, model:live.model, client:live.client, openai:true,
-          evidenceIds:new Set(live.evidenceIds), batchItems, log, onCommitted,
-          isAborted:stale, onRequest:() => { run.convId = id; },
+          chatKey, existing, cfg, reason, model: live.model, client: live.client, openai: true,
+          evidenceIds: new Set(live.evidenceIds), batchItems, log, onCommitted,
+          isAborted: stale, onRequest: () => { run.convId = id; },
         });
       }
     } catch {
       // Failed or incomplete evidence stays eligible for scheduled extraction.
-      result = { skipped:"failed" };
+      result = { skipped: "failed" };
     }
     const current = loadConfig();
-    if (stale() || run.aborted || String(current.botQQ || "") !== bot || !isOpenAiBackend(current)) return false;
+    if (stale() || run.aborted || String(current.botQQ || "") !== bot) return false;
     if (!retireIdleResponseSession(chatKey, existing, bot)) return false;
     if (sameLive) {
       if (live.timer) clearTimeout(live.timer);
       liveChatSessions.delete(chatKey);
     }
     await cleanupOldConversation(id).catch(() => {});
-    log("Responses idle rotation " + chatKey + " 30m " +
+    log("Responses idle rotation " + chatKey + " " + resolveChatIdleMin(cfg) + "m " +
       (result ? result.skipped || "processed" : "no_live_evidence"));
     return true;
   }
 
   function arm(chatKey, live) {
-    if (!live || !responseIdleReason(chatKey)) return;
+    const initCfg = loadConfig();
+    if (!live || !responseIdleReason(chatKey, initCfg)) return;
     const session = getChatSession(chatKey);
     if (!session?.lastActiveAt || !session.turnCount || session.conversationId !== live.id) return;
     const generation = getChatGen(chatKey);
-    const due = session.lastActiveAt + RESPONSE_IDLE_MS;
     const stale = () => liveChatSessions.get(chatKey) !== live || getChatGen(chatKey) !== generation;
-    function schedule(ms) {
+    function schedule(ms, dueAt) {
       live.timer = setTimeout(check, Math.max(0, ms));
       live.timer.unref?.();
-      live.idleDue = Math.max(due, Date.now() + ms);
+      live.idleDue = Math.max(dueAt, Date.now() + Math.max(0, ms));
       live.checkIdle = check;
     }
     async function check() {
@@ -69,15 +68,16 @@ export function createIdleRotation({
       live.timer = null;
       if (stale()) return;
       try {
-        const left = due - Date.now();
-        if (left > 0) return schedule(left);
         const cfg = loadConfig();
-        if (String(cfg.botQQ || "") !== live.bot || !isOpenAiBackend(cfg) || stopping()) return;
-        if (cfg.paused || cfg.dryRun) return schedule(60_000);
-        if (chatQueues.has(chatKey) || buffered(chatKey)) return schedule(2500);
+        const due = session.lastActiveAt + resolveChatIdleMs(cfg);
+        const left = due - Date.now();
+        if (left > 0) return schedule(left, due);
+        if (String(cfg.botQQ || "") !== live.bot || stopping()) return;
+        if (cfg.paused || cfg.dryRun) return schedule(60_000, due);
+        if (chatQueues.has(chatKey) || buffered(chatKey)) return schedule(2500, due);
         await enqueueChat(chatKey, async () => {
           if (stale() || stopping()) return;
-          if (buffered(chatKey)) return schedule(2500);
+          if (buffered(chatKey)) return schedule(2500, due);
           const existing = getChatSession(chatKey);
           if (existing?.conversationId !== live.id || existing.lastActiveAt !== session.lastActiveAt
               || existing.turnCount !== session.turnCount || existing.personaId !== session.personaId) return;
@@ -87,17 +87,23 @@ export function createIdleRotation({
         log("Responses idle rotation deferred for " + chatKey);
       }
     }
-    schedule(due - Date.now());
+    const initDue = session.lastActiveAt + resolveChatIdleMs(initCfg);
+    schedule(initDue - Date.now(), initDue);
   }
 
   // Android can suspend monotonic timers. The gateway's existing watchdog
-  // compares wall time on resume. No database or provider polling is added.
+  // compares wall time on resume and applies live chatIdleRotateMin reductions.
   function checkOverdue() {
     const now = Date.now();
-    for (const live of liveChatSessions.values()) {
-      if (live.timer && live.idleDue <= now) void live.checkIdle();
+    const cfg = loadConfig();
+    const liveIdleMs = resolveChatIdleMs(cfg);
+    for (const [chatKey, live] of liveChatSessions.entries()) {
+      if (!live.timer || !live.checkIdle) continue;
+      const session = getChatSession(chatKey);
+      const effectiveDue = session?.lastActiveAt ? Math.min(live.idleDue, session.lastActiveAt + liveIdleMs) : live.idleDue;
+      if (effectiveDue <= now) void live.checkIdle();
     }
   }
 
-  return {arm, finish, checkOverdue};
+  return { arm, finish, checkOverdue };
 }

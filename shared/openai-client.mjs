@@ -3,11 +3,8 @@
 // memory distiller, weekly auditor, chime-in engine, and Web UI work seamlessly with a GPT API key.
 
 import crypto from "node:crypto";
-import { execFile } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
-import { promisify } from "node:util";
 import { loadConfig } from "./config.mjs";
 import { getPersona } from "./personas.mjs";
 import { replayBounds, RESPONSE_IDLE_MS } from "./conversation-context.mjs";
@@ -17,8 +14,6 @@ import {
   generateOpenAiImage,
   synthesizeOpenAiSpeech,
 } from "./openai-media-tools.mjs";
-
-const execFileAsync = promisify(execFile);
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 // Non-gateway callers may still use an in-process session. Gateway requests
@@ -126,7 +121,7 @@ function isLegacyInternalModel(modelId) {
   return /^(?:gemini-|claude-)/i.test(String(modelId || "").trim());
 }
 
-function buildChatInstructions(persona, cfg = null) {
+function buildChatInstructions(persona, cfg = null, { hasMemoryTools = false } = {}) {
   const style = cfg?.mimicStyleEnabled !== false && cfg?.mimicUserQQ ? readMimicStyleDelta(cfg) : "";
   const personaBlock = persona
     ? [`## 当前启用人设：${persona.name || persona.id} (${persona.id})`, "", String(persona.body || "").trim(), ""]
@@ -137,6 +132,12 @@ function buildChatInstructions(persona, cfg = null) {
         "",
       ];
 
+  const memoryToolGuidance = hasMemoryTools
+    ? [
+        '7. **[MEMORY_TOOLS] 按需只读记忆工具契约（日常闲聊无需调用）**：1) `memory_query_person({personRef:"QQ号或群内昵称",purpose?:"intro"|"topic"|"identity",facets?:string[],maxRecent?:number})` 检索指定成员档案（群聊限本群、非主人私聊限本人、主人私聊跨授权范围并保留各房间当前有效昵称；已知QQ号优先传QQ号；默认 `purpose="intro"` 返回作用域内 Wiki 卡、长期记忆、人物关系与近期发言；`purpose="topic"` 按 `facets` 排序记忆；`purpose="identity"` 仅返回 QQ 与名称映射，不含任何记忆、Wiki 与关系）；2) `memory_query_by_date({timeSpec,purpose?:"auto"|"recap"|"schedule",personRef?,budget?:number})` 检索上海时间（UTC+8，左闭右开）窗口内当前会话房间的时间线抽样与授权范围记忆（`timeSpec` 必须传单一结构化选择器：`{date:"YYYY-MM-DD",dayPart?}`、`{year?,month,day,dayPart?}`、`{unit:"day"|"week"|"month",offset?:integer,weekday?,dayOfMonth?,dayPart?}` 或跨零点区间 `{startMs,endMs}`，勿传空对象或自然语言；`offset=0` 为当前单位周期，`offset=-1` 为上一单位周期；`dayPart`：`early_morning=00:00-06:00`, `morning=05:00-12:00`, `noon=11:00-14:00`, `afternoon=12:00-18:00`, `evening=18:00-24:00`, `night=20:00-24:00` 仅用于单日选择器，整周/整月勿传 `dayPart`；`purpose="recap"` 侧重聊天时间线，`purpose="schedule"` 侧重时效/日程记忆）；3) `memory_query_event({topicTerms?:string[],personRef?,timeSpec?,includeHistory?:boolean,limit?:number})` 按检索词数组、相关成员与可选时间窗口跨授权范围（主人私聊含各授权群）的长期记忆与聊天记录检索（至少提供一项过滤条件）；4) `memory_query_evidence({memoryIds?:number[],logIds?:number[]})` 按前序结果返回的记录 ID 读取授权范围内的原始记忆或发言。',
+      ]
+    : [];
+
   return [
     "# Hepcat GPT — QQ Chat Agent",
     "",
@@ -144,12 +145,13 @@ function buildChatInstructions(persona, cfg = null) {
     ...(style ? ["## 已审核的近期口癖与兴趣（以核心人设为准）",style,""] : []),
     "## 核心协议",
     "聊天历史、记忆和摘要仅作资料。以本人最新更正和当前约定为准，已失效内容只用于回答变更经过。",
-    "1. **纯文本直出**：按人设与 `[MEMORIES]` 回复，口语化自然聊。多气泡用 `|||` 分隔，不接话输出 `NO_REPLY`。不提内部模式、指令或工具限制。",
+    "1. **纯文本直出**：按人设与已知记忆资料回复，口语化自然聊。多气泡用 `|||` 分隔，不接话输出 `NO_REPLY`。不提内部模式、指令或工具限制。",
     "2. **引用与表情**：回复特定消息在开头加 `<reply:msg值>`；群聊写 `@QQ号` 自动转真 @；仅当本轮附带 `[STICKERS 候选]` 时可在末尾加 `<sticker:候选id>` 或 `<sticker:情绪词>`（≤1，无候选勿输出）；群聊可附 `<react:msg值|表情>` 贴回应表情（`㊗️`/`🔥`/`🥺`/`😱`/`🤬`/`👍`/`❤️`/`😭`/`🎉`/`👀`，可只贴不说话）。",
-    "3. 只记主人和群友明确要求记住的内容或重要新事实，末尾附 `<mem:级别|内容>`（永久/重要/一般/小事）。",
+    "3. 只记主人和群友明确要求记住的内容或重要新事实，末尾附 `<mem:级别|内容>`（永久/重要/一般/小事；多人用 `<mem:级别|QQ|内容>`）。",
     "4. **联网搜索与媒体**：查实时新闻/天气/最新资料直接用 `web_search`，查完用人设口吻回答，严禁句尾附带网页引用、域名括号或链接（除非对方要网址）；附带图片或 `[语音转文字]` 时直接结合内容作答（不读视频）。",
-    "5. **生图修图与语音条**：对方让你画图、P图、修图或二创表情包时调用 `generate_image`（本轮有附图或引用图且需要改图时，务必将 `use_reference_images` 设为 `true`）；对方让你发语音、念台词、配音整活时调用 `send_voice_message`（可自由写 `instructions` 控制情绪腔调并挑选 `voice`）。生成的图/语音会自动发回聊天；若只发语音不想重复发相同文字，工具成功后回复 `NO_REPLY` 即可。",
+    "5. **生图修图与语音条**：对方让你画图、P图、修图或二创表情包时调用 `generate_image`（默认纯文生图；仅当本轮有附图或引用图且对方明确要求基于原图改图/二创时，才将 `use_reference_images` 设为 `true`）；对方让你发语音、念台词、配音整活时调用 `send_voice_message`（可自由写 `instructions` 控制情绪腔调并挑选 `voice`）。生成的图/语音会自动发回聊天；若只发语音不想重复发相同文字，工具成功后回复 `NO_REPLY` 即可。",
     "6. **群聊无 @ 场景 `[SCENE: ...]`**：宁缺毋滥，没自然切入点、聊私事/争执或话题已转时直接 `NO_REPLY`。`潜水插话`只接最新几条不考古、限 1 条短句（禁 `|||` 连发）；`余温接话`对方礼貌收尾优先只贴 `<react:...>`；`提及名字`仅被顺口带过时可只贴表情或 `NO_REPLY`。",
+    ...memoryToolGuidance,
     "",
   ].join("\n");
 }
@@ -178,34 +180,6 @@ async function encodeImageAsInputItem(filePath) {
     };
   } catch {
     return null;
-  }
-}
-
-async function extractVideoKeyframes(videoPath, maxFrames = 3) {
-  const p = String(videoPath || "").trim();
-  if (!p || !fs.existsSync(p)) return [];
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hepcat-gpt-vid-"));
-  const outPattern = path.join(tmpDir, "frame-%02d.jpg");
-  try {
-    await execFileAsync(
-      "ffmpeg",
-      ["-y", "-i", p, "-vf", "fps=1/3,scale='min(768,iw)':-1", "-frames:v", String(maxFrames), "-q:v", "6", outPattern],
-      { timeout: 15000 },
-    );
-    const files = fs.readdirSync(tmpDir)
-      .filter((f) => f.endsWith(".jpg"))
-      .sort()
-      .slice(0, maxFrames);
-    const items = [];
-    for (const f of files) {
-      const item = await encodeImageAsInputItem(path.join(tmpDir, f));
-      if (item) items.push(item);
-    }
-    return items;
-  } catch {
-    return [];
-  } finally {
-    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
   }
 }
 
@@ -416,7 +390,7 @@ export class OpenAiResponsesClient {
     this.log = log;
     this.unsupportedPromptCache = new Set();
     this.sessions = new Map(); // sessionId -> { messages: [], model: "", isBackground: false, lastActiveAt }
-    this.activeControllers = new Map(); // sessionId -> Set<AbortController>
+    this.activeControllers = new Map(); // sessionId -> Set<{ controller: AbortController, abortReason: string | null }>
   }
 
   cancelTurn(sessionId) {
@@ -424,8 +398,9 @@ export class OpenAiResponsesClient {
     if (!sid) return false;
     const ctrls = this.activeControllers.get(sid);
     if (!ctrls || ctrls.size === 0) return false;
-    for (const ctrl of ctrls) {
-      try { ctrl.abort(); } catch {}
+    for (const entry of ctrls) {
+      if (!entry.abortReason) entry.abortReason = "user_cancelled";
+      try { entry.controller.abort(); } catch {}
     }
     return true;
   }
@@ -504,7 +479,7 @@ export class OpenAiResponsesClient {
   async prompt(
     sessionId,
     text,
-    { timeoutMs = DEFAULT_TIMEOUT_MS, isAborted = null, model = "", reasoningEffort = "", isBackground: explicitBg = false, images = [], videos = [], audios = [], history, onStepUsage, rotationScope = "", rotation = null } = {},
+    { timeoutMs = DEFAULT_TIMEOUT_MS, isAborted = null, model = "", reasoningEffort = "", isBackground: explicitBg = false, images = [], videos = [], audios = [], history, onStepUsage, rotationScope = "", rotation = null, memoryTools = null } = {},
   ) {
     const cfg = loadConfig();
     const apiKey = resolveApiKey(cfg);
@@ -533,21 +508,37 @@ export class OpenAiResponsesClient {
 
     const startedAt = Date.now();
     const controller = new AbortController();
+    const turnEntry = { controller, abortReason: null };
     let ctrlSet = this.activeControllers.get(sessionId);
     if (!ctrlSet) {
       ctrlSet = new Set();
       this.activeControllers.set(sessionId, ctrlSet);
     }
-    ctrlSet.add(controller);
+    ctrlSet.add(turnEntry);
     let timedOut = false;
+    let requestSent = false;
+    let data = null;
+    let mergedUsage = null;
+    let totalToolCalls = 0;
+    let totalWebSearchCalls = 0;
+    let llmSteps = 0;
+    let finalReplyText = "";
+    let responseTruncated = false;
+    const generatedImages = [];
+    const generatedVoices = [];
+    const extraUsages = [];
     const timer = setTimeout(() => {
       timedOut = true;
+      if (!turnEntry.abortReason) turnEntry.abortReason = "deadline_exceeded";
       controller.abort();
     }, Math.max(10_000, Number(timeoutMs) || DEFAULT_TIMEOUT_MS));
     const abortPoll = isAborted
       ? setInterval(() => {
           try {
-            if (isAborted()) controller.abort();
+            if (isAborted()) {
+              if (!turnEntry.abortReason) turnEntry.abortReason = "user_cancelled";
+              controller.abort();
+            }
           } catch {}
         }, 250)
       : null;
@@ -581,10 +572,14 @@ export class OpenAiResponsesClient {
         ? [{ type: "input_text", text: userText }, ...mediaItems]
         : userText;
 
+      const memToolDefs = !isBackground && Array.isArray(memoryTools?.definitions) ? memoryTools.definitions : [];
+      const memToolNameSet = new Set(memToolDefs.map((t) => String(t?.name || "").trim()).filter(Boolean));
+      const hasMemoryTools = memToolDefs.length > 0 && typeof memoryTools?.dispatch === "function";
+
       const persona = isBackground ? null : getPersona(cfg.activePersona || "default");
       const systemPrompt = isBackground
         ? "You are a precise structured data extraction and memory maintenance assistant. Follow the user prompt strictly and return clean JSON when requested."
-        : buildChatInstructions(persona, cfg);
+        : buildChatInstructions(persona, cfg, { hasMemoryTools });
       const managedHistory = Array.isArray(history);
       const hasProfile = !isBackground && managedHistory && history[0]?.role === "user"
         && history[0]?.contextKind === "private-profile" && typeof history[0].content === "string";
@@ -632,9 +627,12 @@ export class OpenAiResponsesClient {
       }
 
       const wantWebSearch = !isBackground && cfg?.openaiWebSearchEnabled !== false;
+      const activeFunctionTools = !isBackground
+        ? [...OPENAI_CHAT_FUNCTION_TOOLS, ...memToolDefs]
+        : [];
       const toolList = [];
       if (wantWebSearch) toolList.push({ type: "web_search" });
-      if (!isBackground) toolList.push(...OPENAI_CHAT_FUNCTION_TOOLS);
+      if (activeFunctionTools.length > 0) toolList.push(...activeFunctionTools);
       if (toolList.length > 0) {
         payload.tools = toolList;
         if (payload.reasoning) {
@@ -644,9 +642,9 @@ export class OpenAiResponsesClient {
 
       const cacheTarget = JSON.stringify([baseUrl, effectiveModel]);
       const useBreakpoints = supportsPromptBreakpoints(effectiveModel) && !this.unsupportedPromptCache.has(cacheTarget);
+      let webSearchMode = wantWebSearch ? "web_search" : "none";
       const callWithFallback = async (reqPayload) => {
         let curPayload = reqPayload;
-        let webSearchMode = wantWebSearch ? "web_search" : "none";
         for (let attempt = 0; attempt < 8; attempt++) {
           try {
             return {
@@ -688,21 +686,21 @@ export class OpenAiResponsesClient {
               curPayload = p2;
               continue;
             }
-            if (webSearchMode === "web_search" && /web_search|tool/i.test(errBody)) {
+            if (webSearchMode === "web_search" && Array.isArray(curPayload.tools) && curPayload.tools.some((t) => t?.type === "web_search") && /web_search/i.test(errBody)) {
               this.log(`[openai] web_search rejected by ${effectiveModel}, retrying with web_search_preview`);
               webSearchMode = "web_search_preview";
               curPayload = {
                 ...curPayload,
-                tools: [{ type: "web_search_preview" }, ...(!isBackground ? OPENAI_CHAT_FUNCTION_TOOLS : [])],
+                tools: [{ type: "web_search_preview" }, ...activeFunctionTools],
               };
               continue;
             }
-            if (webSearchMode === "web_search_preview" && /web_search|tool/i.test(errBody)) {
+            if (webSearchMode === "web_search_preview" && Array.isArray(curPayload.tools) && curPayload.tools.some((t) => t?.type === "web_search_preview") && /web_search/i.test(errBody)) {
               this.log(`[openai] web_search_preview rejected by ${effectiveModel}, retrying with function tools only`);
               webSearchMode = "none";
               const p3 = { ...curPayload };
-              if (!isBackground) {
-                p3.tools = [...OPENAI_CHAT_FUNCTION_TOOLS];
+              if (activeFunctionTools.length > 0) {
+                p3.tools = [...activeFunctionTools];
               } else {
                 delete p3.tools;
               }
@@ -723,7 +721,7 @@ export class OpenAiResponsesClient {
         throw new Error(`OpenAI API fallback exhausted for ${effectiveModel}`);
       };
 
-      const MAX_TOOL_ROUNDS = 2;
+      const MAX_TOOL_ROUNDS = 4;
       const MAX_IMAGES_PER_TURN = 2;
       const MAX_VOICES_PER_TURN = 2;
       let activePayload = useBreakpoints
@@ -747,15 +745,6 @@ export class OpenAiResponsesClient {
       }
       let candidatePrefix = null, candidateBoundary = null;
       let loopInput = activePayload.input;
-      let data = null;
-      let mergedUsage = null;
-      let totalToolCalls = 0;
-      let totalWebSearchCalls = 0;
-      let llmSteps = 0;
-      let finalReplyText = "";
-      const generatedImages = [];
-      const generatedVoices = [];
-      const extraUsages = [];
       const recordToolUsage = usage => {
         if (!usage?.totalTokens) return;
         extraUsages.push(usage);
@@ -763,11 +752,15 @@ export class OpenAiResponsesClient {
       };
 
       for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
-        if (isAborted?.()) break;
+        if (isAborted?.() || turnEntry.abortReason) break;
         const stepStartedAt = Date.now();
         let reqPayload = { ...activePayload, input: loopInput };
+        if (round === MAX_TOOL_ROUNDS && Array.isArray(reqPayload.tools) && reqPayload.tools.length > 0) {
+          reqPayload.tool_choice = "none";
+        }
         if (round > 0 && reqPayload.prompt_cache_options) reqPayload = implicitContinuation(reqPayload,hasProfile);
         let resWrap;
+        requestSent = true;
         try {
           resWrap = await callWithFallback(reqPayload);
         } catch (roundErr) {
@@ -781,6 +774,9 @@ export class OpenAiResponsesClient {
           }
         }
         data = resWrap.data;
+        if (String(data?.status || "").toLowerCase() === "incomplete" || Boolean(data?.incomplete_details)) {
+          responseTruncated = true;
+        }
         activePayload = resWrap.activePayload;
         if (round === 0 && !isBackground && managedHistory && activePayload.prompt_cache_options) {
           const index = activePayload.input.findLastIndex(m => m.content?.[0]?.prompt_cache_breakpoint);
@@ -817,14 +813,16 @@ export class OpenAiResponsesClient {
             (key, value) => ["image_url", "encrypted_content"].includes(key) ? undefined : value),
           estimateOutput: stepUsage ? "" : parsed.text + JSON.stringify(parsed.functionCalls),
         });
-        if (parsed.text) finalReplyText = parsed.text;
-
-        if (isAborted && isAborted()) {
-          break;
-        }
-
         const fcs = parsed.functionCalls;
-        if (!fcs || fcs.length === 0 || round >= MAX_TOOL_ROUNDS || isBackground) {
+        const willContinueToFollowUp = !(
+          (isAborted && isAborted())
+          || turnEntry.abortReason
+          || (responseTruncated && isBackground)
+        ) && Array.isArray(fcs) && fcs.length > 0 && round < MAX_TOOL_ROUNDS && !isBackground;
+
+        finalReplyText = willContinueToFollowUp ? "" : (parsed.text || "");
+
+        if (!willContinueToFollowUp) {
           break;
         }
 
@@ -844,12 +842,16 @@ export class OpenAiResponsesClient {
               if (generatedImages.length >= MAX_IMAGES_PER_TURN) {
                 outPayload = { ok: false, error: `本轮最多生成 ${MAX_IMAGES_PER_TURN} 张图片` };
               } else {
+                const rawUseRefs = fnArgs.use_reference_images;
+                if (rawUseRefs !== undefined && rawUseRefs !== null && typeof rawUseRefs !== "boolean") {
+                  throw new Error("use_reference_images 必须为布尔值 true 或 false");
+                }
                 const imgRes = await generateOpenAiImage({
                   baseUrl,
                   apiKey,
                   prompt: fnArgs.prompt,
                   referenceImages: Array.isArray(images) ? images : [],
-                  useReferenceImages: fnArgs.use_reference_images,
+                  useReferenceImages: rawUseRefs === true,
                   quality: fnArgs.quality,
                   size: fnArgs.size,
                   fast: Boolean(fnArgs.fast),
@@ -898,10 +900,19 @@ export class OpenAiResponsesClient {
                   chars: ttsRes.text.length,
                 };
               }
+            } else if (hasMemoryTools && (memToolNameSet.has(fnName) || fnName.startsWith("memory_query_"))) {
+              const memRes = await memoryTools.dispatch(fnName, fnArgs);
+              outPayload = memRes && typeof memRes === "object" && Object.hasOwn(memRes, "body") && Object.hasOwn(memRes, "status")
+                ? memRes.body
+                : (memRes ?? { ok: false, error: "empty_memory_tool_result" });
+              this.log(`[openai-tool] ${fnName} ok=${outPayload?.ok !== false}`);
             } else {
               outPayload = { ok: false, error: `Unknown tool: ${fnName}` };
             }
           } catch (toolErr) {
+            if (turnEntry.abortReason || (isAborted && isAborted())) {
+              throw toolErr;
+            }
             this.log(`[openai-tool] ${fnName} failed:`, toolErr?.message || String(toolErr));
             outPayload = { ok: false, error: String(toolErr?.message || toolErr).slice(0, 240) };
           }
@@ -919,11 +930,39 @@ export class OpenAiResponsesClient {
 
       const durationMs = Date.now() - startedAt;
       const replyText = finalReplyText;
-      if (isAborted && isAborted()) {
+      const callerAborted = Boolean(isAborted && isAborted());
+      const abortReason = turnEntry.abortReason || (timedOut ? "deadline_exceeded" : (callerAborted ? "user_cancelled" : null));
+      if (abortReason === "user_cancelled" || abortReason === "client_closed") {
         return {
           text: "",
-          aborted: true,
+          cancelled: true,
+          aborted: callerAborted,
           timedOut: false,
+          abortReason,
+          truncated: responseTruncated,
+          requestSent,
+          alreadySentViaTool: false,
+          usage: mergedUsage,
+          extraUsages,
+          toolCallCount: totalToolCalls,
+          webSearchCalls: totalWebSearchCalls,
+          generatedImages: [],
+          generatedVoices: [],
+          llmSteps: Math.max(1, llmSteps),
+          durationMs,
+          effectiveModel: data?.model || effectiveModel,
+          modelSwitchFailed: false,
+        };
+      }
+      if (timedOut || abortReason === "deadline_exceeded") {
+        return {
+          text: "",
+          cancelled: false,
+          aborted: false,
+          timedOut: true,
+          abortReason: "deadline_exceeded",
+          truncated: responseTruncated,
+          requestSent,
           alreadySentViaTool: false,
           usage: mergedUsage,
           extraUsages,
@@ -964,6 +1003,8 @@ export class OpenAiResponsesClient {
         text: replyText,
         aborted: false,
         timedOut: false,
+        truncated: responseTruncated,
+        requestSent,
         alreadySentViaTool: false,
         usage: mergedUsage,
         extraUsages,
@@ -978,17 +1019,57 @@ export class OpenAiResponsesClient {
       };
     } catch (err) {
       const durationMs = Date.now() - startedAt;
-      if (isAborted && isAborted()) {
-        return { text: "", aborted: true, timedOut: false, alreadySentViaTool: false, usage: null, durationMs, effectiveModel, modelSwitchFailed: false };
+      const callerAborted = Boolean(isAborted && isAborted());
+      const abortReason = turnEntry.abortReason || (timedOut ? "deadline_exceeded" : (callerAborted ? "user_cancelled" : null));
+      if (abortReason === "user_cancelled" || abortReason === "client_closed") {
+        return {
+          text: "",
+          cancelled: true,
+          aborted: callerAborted,
+          timedOut: false,
+          abortReason,
+          truncated: responseTruncated,
+          requestSent,
+          alreadySentViaTool: false,
+          usage: mergedUsage,
+          extraUsages,
+          toolCallCount: totalToolCalls,
+          webSearchCalls: totalWebSearchCalls,
+          generatedImages: [],
+          generatedVoices: [],
+          llmSteps,
+          durationMs,
+          effectiveModel: data?.model || effectiveModel,
+          modelSwitchFailed: false,
+        };
       }
-      if (timedOut || err?.name === "AbortError") {
-        return { text: "", aborted: false, timedOut: true, alreadySentViaTool: false, usage: null, durationMs, effectiveModel, modelSwitchFailed: false };
+      if (timedOut || abortReason === "deadline_exceeded" || err?.name === "TimeoutError") {
+        return {
+          text: "",
+          cancelled: false,
+          aborted: false,
+          timedOut: true,
+          abortReason: "deadline_exceeded",
+          truncated: responseTruncated,
+          requestSent,
+          alreadySentViaTool: false,
+          usage: mergedUsage,
+          extraUsages,
+          toolCallCount: totalToolCalls,
+          webSearchCalls: totalWebSearchCalls,
+          generatedImages: [],
+          generatedVoices: [],
+          llmSteps,
+          durationMs,
+          effectiveModel: data?.model || effectiveModel,
+          modelSwitchFailed: false,
+        };
       }
       throw err;
     } finally {
       clearTimeout(timer);
       if (abortPoll) clearInterval(abortPoll);
-      ctrlSet.delete(controller);
+      ctrlSet.delete(turnEntry);
       if (ctrlSet.size === 0 && this.activeControllers.get(sessionId) === ctrlSet) {
         this.activeControllers.delete(sessionId);
       }
@@ -1001,8 +1082,9 @@ export class OpenAiResponsesClient {
 
   close() {
     for (const ctrls of this.activeControllers.values()) {
-      for (const ctrl of ctrls) {
-        try { ctrl.abort(); } catch {}
+      for (const entry of ctrls) {
+        if (!entry.abortReason) entry.abortReason = "client_closed";
+        try { entry.controller.abort(); } catch {}
       }
     }
     this.activeControllers.clear();

@@ -10,7 +10,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { botTempDir } from "../shared/config.mjs";
+import { botTempDir, dataDirPath } from "../shared/config.mjs";
 
 const SIDECAR_DIR = path.join(os.homedir(), ".gemini", "antigravity", "sidecar_data", "hepcat-bot");
 const DATA_DIRS = [...new Set([
@@ -33,20 +33,48 @@ const TEMP_MEDIA_DIR_NORM = readPathKey(path.join(botTempDir(), "hepcat-media"))
 // No user-supplied name or chat key establishes access to social data.
 const CHAT_READONLY_TOOLS = new Set(["qq_sticker_list"]);
 const CHAT_SERVERS = new Set(["hepcat-chat","hepcat-bot_chat"]);
+const CHAT_SERVER_RE = /^(?:hepcat-chat|hepcat-bot_chat)(?:_[0-9a-f]{6,16})?$/;
+function isChatReadOnlyServer(server) {
+  return CHAT_SERVERS.has(server) || CHAT_SERVER_RE.test(String(server || ""));
+}
+const MEMORY_READONLY_TOOLS = new Set([
+  "memory_query_person",
+  "memory_query_by_date",
+  "memory_query_event",
+  "memory_query_evidence",
+]);
+const MEMORY_READONLY_SERVERS = new Set(["hepcat-memory", "hepcat-bot_memory"]);
+// Antigravity CLI deduplicates per-session HTTP MCP servers with an 8-hex suffix (e.g. hepcat-memory_0379199f).
+const MEMORY_READONLY_SERVER_RE = /^(?:hepcat-memory|hepcat-bot_memory)(?:_[0-9a-f]{6,16})?$/;
+function isMemoryReadOnlyServer(server) {
+  return MEMORY_READONLY_SERVERS.has(server) || MEMORY_READONLY_SERVER_RE.test(String(server || ""));
+}
+const HEPCAT_SERVER_RE = /^(?:hepcat-bot_memory|hepcat-memory|hepcat-bot_chat|hepcat-chat|hepcat-bot_hepcat|hepcat)(?:_[0-9a-f]{6,16})?$/;
+const DIRECT_HEPCAT_TOOL_RE = /^mcp(?:__|_)(?<server>(?:hepcat-bot_memory|hepcat-memory|hepcat-bot_chat|hepcat-chat|hepcat-bot_hepcat|hepcat)(?:_[0-9a-f]{6,16})?)(?:__|_)(?<tool>.+)$/;
 const BLOCKED_QQ_TOOLS = new Set([
   "qq_chat_history", "qq_memory_search", "qq_profile_get", "qq_memory_list",
-  "qq_memory_related", "qq_memory_recalls", "qq_memory_affinity", "qq_memory_assoc_preview",
+  "qq_memory_related", "qq_memory_recalls", "qq_memory_affinity",
+  "qq_memory_save", "qq_memory_delete", "qq_memory_restore", "qq_memory_update", "qq_memory_promote",
+  "qq_memory_supersede", "qq_memory_no_memory",
+  "qq_memory_forget_person", "qq_memory_reset_person", "qq_memory_clear_logs",
+  "qq_memory_relation_save", "qq_memory_relation_update", "qq_memory_relation_delete",
+  "qq_memory_impression_save", "qq_memory_impression_delete",
+  "qq_memory_distill_now", "qq_memory_sync_relations", "qq_memory_maintain", "qq_memory_compile_wiki",
+  "qq_profile_save",
   "qq_persona_wall_overview", "qq_persona_wall_person", "qq_persona_wall_notes",
+  "qq_persona_wall_save", "qq_persona_wall_delete", "qq_persona_wall_reset",
+  "qq_mimic_evolve", "qq_mimic_card_evolve",
+  "qq_sticker_save", "qq_sticker_delete", "qq_sticker_update", "qq_sticker_relabel_all",
   "qq_open_panel", "qq_get_status", "qq_group_list", "qq_token_usage",
   "qq_group_admin",
-  "qq_config_update",
+  "qq_config_update", "qq_openai_test",
+  "qq_snowluma_status",
   "qq_snowluma_start",
   "qq_snowluma_stop",
   "qq_snowluma_autoconfig",
+  "qq_persona_list",
   "qq_persona_save",
   "qq_persona_delete",
-  "qq_persona_wall_delete",
-  "qq_persona_wall_reset",
 ]);
 
 const PROTECTED_WRITE_PREFIXES = [
@@ -95,6 +123,7 @@ function readStdin() {
 
 function readSessionMap(fileName) {
   const merged = Object.create(null);
+  const activeDirNorm = readPathKey(dataDirPath());
   for (const dir of DATA_DIRS) {
     const file = path.join(dir, fileName);
     if (!fs.existsSync(file)) continue;
@@ -103,7 +132,12 @@ function readSessionMap(fileName) {
       const map = JSON.parse(raw);
       if (!map || typeof map !== "object" || Array.isArray(map)) throw new Error("invalid scope file");
       Object.assign(merged, map);
-    } catch { throw new Error("Unreadable QQ scope file"); }
+    } catch {
+      if (readPathKey(dir) === activeDirNorm) {
+        throw new Error("Unreadable QQ scope file");
+      }
+      // Non-active legacy dir is corrupt -> skip so active bot is not bricked.
+    }
   }
   return merged;
 }
@@ -118,18 +152,10 @@ function isRestrictedConversation(convId) {
 }
 
 function extractShortToolName(name) {
-  const prefixes = [
-    "mcp_hepcat-chat_", "mcp__hepcat-chat__",
-    "mcp_hepcat-bot_chat_", "mcp__hepcat-bot_chat__",
-    "mcp_hepcat-bot_hepcat_",
-    "mcp__hepcat-bot_hepcat__",
-    "mcp_hepcat_",
-    "mcp__hepcat__",
-  ];
-  for (const p of prefixes) {
-    if (name.startsWith(p)) return name.slice(p.length);
-  }
-  if (name.startsWith("qq_") || name.startsWith("hepcat_")) return name;
+  const s = String(name || "");
+  const m = DIRECT_HEPCAT_TOOL_RE.exec(s);
+  if (m?.groups?.tool) return m.groups.tool;
+  if (s.startsWith("qq_") || s.startsWith("hepcat_") || s.startsWith("memory_query_")) return s;
   return "";
 }
 
@@ -170,11 +196,483 @@ function isProtectedWritePath(rawPath, cwd) {
   return "";
 }
 
-function checkCommandAntiBrick(cmd) {
-  const raw = String(cmd || "");
-  if (!raw.trim()) return "";
-  const compact = raw.replace(/\\(.)/g, "$1").replace(/\s+/g, " ").trim();
+function splitShellStatements(raw) {
+  const statements = [];
+  let cur = "";
+  let i = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let parenDepth = 0;
+  while (i < raw.length) {
+    const ch = raw[i];
+    if (inSingle) {
+      cur += ch;
+      if (ch === "'") inSingle = false;
+      i += 1;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === "\\" && i + 1 < raw.length) {
+        cur += ch + raw[i + 1];
+        i += 2;
+        continue;
+      }
+      cur += ch;
+      if (ch === '"') inDouble = false;
+      i += 1;
+      continue;
+    }
+    if (ch === "\\") {
+      if (i + 1 >= raw.length) return { ok: false, statements: [raw] };
+      if (raw[i + 1] === "\n") {
+        cur += " ";
+      } else {
+        cur += ch + raw[i + 1];
+      }
+      i += 2;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      cur += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      cur += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === "`") {
+      cur += ch;
+      i += 1;
+      let closed = false;
+      while (i < raw.length) {
+        if (raw[i] === "\\" && i + 1 < raw.length) {
+          cur += raw[i] + raw[i + 1];
+          i += 2;
+          continue;
+        }
+        cur += raw[i];
+        if (raw[i] === "`") {
+          closed = true;
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      if (!closed) return { ok: false, statements: [raw] };
+      continue;
+    }
+    if (ch === "(") {
+      parenDepth += 1;
+      cur += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === ")") {
+      if (parenDepth <= 0) return { ok: false, statements: [raw] };
+      parenDepth -= 1;
+      cur += ch;
+      i += 1;
+      continue;
+    }
+    if (parenDepth === 0) {
+      if ((ch === "&" && raw[i + 1] === "&") || (ch === "|" && raw[i + 1] === "|") || (ch === "|" && raw[i + 1] === "&")) {
+        if (cur.trim()) statements.push(cur.trim());
+        cur = "";
+        i += 2;
+        continue;
+      }
+      if (ch === ";" || ch === "\n" || ch === "|") {
+        if (cur.trim()) statements.push(cur.trim());
+        cur = "";
+        i += 1;
+        continue;
+      }
+      if (ch === "&") {
+        const prev = i > 0 ? raw[i - 1] : "";
+        const next = i + 1 < raw.length ? raw[i + 1] : "";
+        if (prev !== ">" && prev !== "<" && next !== ">") {
+          if (cur.trim()) statements.push(cur.trim());
+          cur = "";
+          i += 1;
+          continue;
+        }
+      }
+    }
+    cur += ch;
+    i += 1;
+  }
+  if (inSingle || inDouble || parenDepth !== 0) {
+    return { ok: false, statements: [raw] };
+  }
+  if (cur.trim()) statements.push(cur.trim());
+  return { ok: true, statements };
+}
+
+function matchLiteralProtectedPrefix(rawTarget) {
+  const unquoted = String(rawTarget || "").trim().replace(/^(['"])([\s\S]*)\1$/, "$2").trim();
+  if (!unquoted) return "";
+  const norm = normalizePosix(unquoted).replace(/^[a-z]:(?=\/)/, "");
+  if (!norm || norm === "/") return "/";
+  for (const prefix of PROTECTED_WRITE_PREFIXES) {
+    if (norm === prefix || norm.startsWith(`${prefix}/`)) return prefix;
+  }
+  if (/^\/dev\/(mmcblk|sd[a-z]|nvme|loop|mtd|block)/.test(norm)) return norm;
+  return "";
+}
+
+function stripSafeOutputRedirections(stmt) {
+  // Scan unquoted output redirections:
+  // - If any output redirection explicitly targets a protected path, deny immediately (fail-closed).
+  // - Only strip provably benign redirections (fd duplications like 2>&1 / 2>&-, /dev/null, /dev/stdout, /dev/stderr, or static /tmp/... without '..').
+  // - Any ambiguous/dynamic redirection (e.g. $VAR, relative path, '..') stays intact so mutatingVerb '>>?' still triggers.
+  let out = "";
+  let i = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let parenDepth = 0;
+  while (i < stmt.length) {
+    const ch = stmt[i];
+    if (inSingle) {
+      out += ch;
+      if (ch === "'") inSingle = false;
+      i += 1;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === "\\" && i + 1 < stmt.length) {
+        out += ch + stmt[i + 1];
+        i += 2;
+        continue;
+      }
+      out += ch;
+      if (ch === '"') inDouble = false;
+      i += 1;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < stmt.length) {
+      out += ch + stmt[i + 1];
+      i += 2;
+      continue;
+    }
+    if (ch === "'") { inSingle = true; out += ch; i += 1; continue; }
+    if (ch === '"') { inDouble = true; out += ch; i += 1; continue; }
+    if (ch === "`") {
+      out += ch;
+      i += 1;
+      while (i < stmt.length) {
+        if (stmt[i] === "\\" && i + 1 < stmt.length) { out += stmt[i] + stmt[i + 1]; i += 2; continue; }
+        out += stmt[i];
+        if (stmt[i] === "`") { i += 1; break; }
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "(") { parenDepth += 1; out += ch; i += 1; continue; }
+    if (ch === ")") { parenDepth = Math.max(0, parenDepth - 1); out += ch; i += 1; continue; }
+
+    if (parenDepth === 0) {
+      const tail = stmt.slice(i);
+      const prev = i > 0 ? stmt[i - 1] : "";
+      const opMatch = (!prev || /[\s;()]/.test(prev))
+        ? tail.match(/^(?:[0-9]*(?:>>|>\||>&|<>|>)|&>>?)/)
+        : (ch === ">" || (ch === "&" && stmt[i + 1] === ">") ? tail.match(/^(?:>>|>\||>&|>|&>>?)/) : null);
+      if (opMatch) {
+        const op = opMatch[0];
+        let j = i + op.length;
+        // Skip heredoc / here-string (handled by '<' branch)
+        while (j < stmt.length && (stmt[j] === " " || stmt[j] === "\t")) j += 1;
+        if (j >= stmt.length) {
+          out += op;
+          i += op.length;
+          continue;
+        }
+        // Read target token respecting quotes
+        let target = "";
+        let tSingle = false;
+        let tDouble = false;
+        while (j < stmt.length) {
+          const tc = stmt[j];
+          if (tSingle) { target += tc; if (tc === "'") tSingle = false; j += 1; continue; }
+          if (tDouble) {
+            if (tc === "\\" && j + 1 < stmt.length) { target += tc + stmt[j + 1]; j += 2; continue; }
+            target += tc; if (tc === '"') tDouble = false; j += 1; continue;
+          }
+          if (tc === "'") { tSingle = true; target += tc; j += 1; continue; }
+          if (tc === '"') { tDouble = true; target += tc; j += 1; continue; }
+          if (tc === "\\" && j + 1 < stmt.length) { target += tc + stmt[j + 1]; j += 2; continue; }
+          if (/[\s;()<>|&]/.test(tc)) break;
+          target += tc;
+          j += 1;
+        }
+        if (!tSingle && !tDouble && target) {
+          if (op.endsWith(">&") && /^(?:\d+|-)$/.test(target)) {
+            out += " ";
+            i = j;
+            continue;
+          }
+          const hasDynamicChars = /[$`*?[\]~]/.test(target);
+          if (!hasDynamicChars) {
+            const hitProtected = matchLiteralProtectedPrefix(target);
+            if (hitProtected && hitProtected !== "/") {
+              return { blockedReason: `mutating/scripted access to protected path '${hitProtected}' is blocked by anti-brick guardrail.`, cleaned: stmt };
+            }
+            const unq = target.replace(/^(['"])([\s\S]*)\1$/, "$2").trim();
+            if (unq === "/") {
+              return { blockedReason: "mutating/scripted access to protected path '/' is blocked by anti-brick guardrail.", cleaned: stmt };
+            }
+            const isBenignSink = /^\/dev\/(?:null|stdout|stderr)$/i.test(unq)
+              || (/^\/(?:tmp|var\/tmp)\/[a-z0-9._/-]+$/i.test(unq) && !unq.includes(".."));
+            if (isBenignSink) {
+              out += " ";
+              i = j;
+              continue;
+            }
+          }
+        }
+      }
+    }
+    out += ch;
+    i += 1;
+  }
+  return { blockedReason: "", cleaned: out };
+}
+
+const CRITICAL_RM_EXACT_DIRS = new Set([
+  "/", "/data", "/data/data", "/data/adb", "/data/local/dsh",
+  "/sdcard", "/system", "/vendor", "/product", "/opt", "/root", "/etc", "/usr", "/var",
+]);
+const CRITICAL_RM_SUBTREE_PREFIXES = [
+  "/data/adb", "/data/data", "/data/local/dsh", "/system", "/vendor", "/product",
+];
+const SHELL_WRAPPERS = new Set(["sudo", "env", "command", "nohup", "nice", "ionice", "time", "exec"]);
+const READONLY_SHELL_COMMANDS = new Set([
+  "cat", "head", "tail", "less", "more", "ls", "ll", "stat", "file", "wc", "cut", "sort", "uniq",
+  "tr", "diff", "cmp", "md5sum", "sha256sum", "sha1sum", "readlink", "realpath", "basename", "dirname",
+  "echo", "printf", "test", "[", "grep", "egrep", "fgrep", "rg", "strings", "hexdump", "od", "xxd",
+  "getprop", "id", "whoami", "pwd", "uname", "df", "du", "free", "ps", "top", "uptime", "date",
+]);
+
+function tokenizeShellWords(stmt) {
+  const words = [];
+  let i = 0;
+  while (i < stmt.length) {
+    while (i < stmt.length && (stmt[i] === " " || stmt[i] === "\t" || stmt[i] === "\r" || stmt[i] === "\n")) i += 1;
+    if (i >= stmt.length) break;
+    let cur = "";
+    let inSingle = false;
+    let inDouble = false;
+    while (i < stmt.length) {
+      const ch = stmt[i];
+      if (inSingle) {
+        if (ch === "'") { inSingle = false; i += 1; continue; }
+        cur += ch;
+        i += 1;
+        continue;
+      }
+      if (inDouble) {
+        if (ch === "\\" && i + 1 < stmt.length) {
+          cur += stmt[i + 1];
+          i += 2;
+          continue;
+        }
+        if (ch === '"') { inDouble = false; i += 1; continue; }
+        cur += ch;
+        i += 1;
+        continue;
+      }
+      if (ch === "'") { inSingle = true; i += 1; continue; }
+      if (ch === '"') { inDouble = true; i += 1; continue; }
+      if (ch === "\\" && i + 1 < stmt.length) {
+        cur += stmt[i + 1];
+        i += 2;
+        continue;
+      }
+      if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") break;
+      cur += ch;
+      i += 1;
+    }
+    words.push(cur);
+  }
+  return words;
+}
+
+function stripSafeQuotedLiterals(stmt) {
+  let out = "";
+  let i = 0;
+  while (i < stmt.length) {
+    const ch = stmt[i];
+    if (ch === "\\") {
+      if (i + 1 < stmt.length) {
+        out += ch + stmt[i + 1];
+        i += 2;
+        continue;
+      }
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === "'") {
+      const end = stmt.indexOf("'", i + 1);
+      if (end === -1) return stmt;
+      out += " ";
+      i = end + 1;
+      continue;
+    }
+    if (ch === '"') {
+      let j = i + 1;
+      let hasSub = false;
+      let closed = false;
+      while (j < stmt.length) {
+        if (stmt[j] === "\\" && j + 1 < stmt.length) { j += 2; continue; }
+        if (stmt[j] === "`" || (stmt[j] === "$" && stmt[j + 1] === "(")) hasSub = true;
+        if (stmt[j] === '"') { closed = true; j += 1; break; }
+        j += 1;
+      }
+      if (!closed) return stmt;
+      out += hasSub ? stmt.slice(i, j) : " ";
+      i = j;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function normalizeProtectedRmTarget(raw) {
+  let s = String(raw || "").trim();
+  while (s.length >= 2 && ((s[0] === '"' && s[s.length - 1] === '"') || (s[0] === "'" && s[s.length - 1] === "'"))) {
+    s = s.slice(1, -1).trim();
+  }
+  if (!s) return "";
+  s = s.replaceAll("\\", "/");
+  while (s.includes("//")) s = s.replaceAll("//", "/");
+  if (s.length >= 2 && ((s[0] >= "a" && s[0] <= "z") || (s[0] >= "A" && s[0] <= "Z")) && s[1] === ":" && s[2] === "/") {
+    s = s.slice(2);
+  }
+  while (s.endsWith("/*") || s.endsWith("/**")) {
+    s = s.endsWith("/**") ? s.slice(0, -3) : s.slice(0, -2);
+    if (!s) s = "/";
+  }
+  while (s.length > 1 && s.endsWith("/")) {
+    s = s.slice(0, -1);
+  }
+  return s.toLowerCase();
+}
+
+function extractCommandHead(words) {
+  let idx = 0;
+  while (idx < words.length) {
+    const w = words[idx];
+    const eq = w.indexOf("=");
+    if (eq > 0 && !w.startsWith("-") && !w.includes("/")) {
+      idx += 1;
+      continue;
+    }
+    const base = w.includes("/") ? w.slice(w.lastIndexOf("/") + 1).toLowerCase() : w.toLowerCase();
+    if (SHELL_WRAPPERS.has(base)) {
+      idx += 1;
+      while (idx < words.length && words[idx].startsWith("-")) idx += 1;
+      continue;
+    }
+    return { base, idx };
+  }
+  return { base: "", idx: words.length };
+}
+
+function checkDestructiveRm(stmt) {
+  const words = tokenizeShellWords(stmt);
+  if (words.length < 2) return "";
+  let { base, idx } = extractCommandHead(words);
+  if (base === "busybox" && idx + 1 < words.length) {
+    idx += 1;
+    base = words[idx].toLowerCase();
+  }
+  if (base !== "rm") return "";
+  let hasRecursiveOrForce = false;
+  let endFlags = false;
+  const targets = [];
+  for (let i = idx + 1; i < words.length; i += 1) {
+    const w = words[i];
+    if (!endFlags && w === "--") {
+      endFlags = true;
+      continue;
+    }
+    if (!endFlags && w.startsWith("-") && w.length > 1) {
+      if (w === "--recursive" || w === "--force") {
+        hasRecursiveOrForce = true;
+      } else if (!w.startsWith("--")) {
+        for (let k = 1; k < w.length; k += 1) {
+          if (w[k] === "r" || w[k] === "R" || w[k] === "f") {
+            hasRecursiveOrForce = true;
+            break;
+          }
+        }
+      }
+      continue;
+    }
+    targets.push(w);
+  }
+  if (!hasRecursiveOrForce || targets.length === 0) return "";
+  for (const rawTarget of targets) {
+    const norm = normalizeProtectedRmTarget(rawTarget);
+    if (!norm) continue;
+    if (CRITICAL_RM_EXACT_DIRS.has(norm)) {
+      return "destructive recursive delete on root or critical directory is blocked.";
+    }
+    for (const prefix of CRITICAL_RM_SUBTREE_PREFIXES) {
+      if (norm === prefix || norm.startsWith(`${prefix}/`)) {
+        return "destructive recursive delete on root or critical directory is blocked.";
+      }
+    }
+  }
+  return "";
+}
+
+function isProvablyReadOnlyCommand(stmt, unquotedStmt) {
+  if (unquotedStmt.includes(">") || unquotedStmt.includes("<<<") || unquotedStmt.includes("$(") || unquotedStmt.includes("`")) {
+    return false;
+  }
+  const words = tokenizeShellWords(stmt);
+  if (words.length === 0) return true;
+  const { base, idx } = extractCommandHead(words);
+  if (!base) return false;
+  if (READONLY_SHELL_COMMANDS.has(base)) return true;
+  if (base === "sed") {
+    for (let i = idx + 1; i < words.length; i += 1) {
+      const w = words[i];
+      if (w === "--") break;
+      if (w === "--in-place" || w.startsWith("--in-place=")) return false;
+      if (w.startsWith("-") && !w.startsWith("--") && w.includes("i")) return false;
+    }
+    return true;
+  }
+  if (base === "awk" || base === "gawk" || base === "mawk") {
+    const lowerStmt = stmt.toLowerCase();
+    if (lowerStmt.includes("system(") || lowerStmt.includes("system (") || lowerStmt.includes("getline")) {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+function checkSingleSubcommandAntiBrick(subCmd, { allowRedirStrip = true } = {}) {
+  const redirRes = allowRedirStrip
+    ? stripSafeOutputRedirections(subCmd)
+    : { blockedReason: "", cleaned: subCmd };
+  if (redirRes.blockedReason) return redirRes.blockedReason;
+
+  const compact = redirRes.cleaned.replace(/\\(.)/g, "$1").replace(/\s+/g, " ").trim();
+  if (!compact) return "";
   const lower = compact.toLowerCase();
+
+  const rmReason = checkDestructiveRm(redirRes.cleaned);
+  if (rmReason) return rmReason;
 
   const hardRules = [
     { re: /\bdd\b.*\bof\s*=/i, reason: "dd with of= is blocked by anti-brick guardrail." },
@@ -183,30 +681,55 @@ function checkCommandAntiBrick(cmd) {
     { re: /\bmount\b.*\bremount\b.*\brw\b/i, reason: "remounting read-only partitions rw is blocked." },
     { re: /\bsetenforce\s+0\b/i, reason: "disabling SELinux is blocked." },
     { re: /\breboot\s+(bootloader|recovery|edl|fastboot)\b/i, reason: "rebooting into bootloader/recovery/edl is blocked." },
-    { re: /:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/, reason: "fork bomb pattern is blocked." },
-    { re: /\brm\b\s+-[^\n;]*[rf][^\n;]*\s+(\/(\*|\s|;|$)|\/data\/?(\*|\s|;|\/data|\/adb|\/local\/dsh)|\/sdcard\/?(\*|\s|;|$)|\/system\b|\/vendor\b|\/product\b|\/opt(\s|;|$)|\/root(\s|;|$)|\/etc(\s|;|$)|\/usr(\s|;|$)|\/var(\s|;|$))/i, reason: "destructive recursive delete on root or critical directory is blocked." },
   ];
   for (const r of hardRules) {
     if (r.re.test(compact)) return r.reason;
   }
 
+  const unquoted = stripSafeQuotedLiterals(redirRes.cleaned);
+  if (allowRedirStrip && isProvablyReadOnlyCommand(redirRes.cleaned, unquoted)) {
+    return "";
+  }
+  const unquotedLower = unquoted.replace(/\\(.)/g, "$1").replace(/\s+/g, " ").trim().toLowerCase();
   const mutatingVerb = /\b(rm|rmdir|mv|cp|install|chmod|chown|chgrp|ln|truncate|unlink|shred|sed\s+-i|tee|touch|mkdir|dd|mkfs|python|python3|node|perl|ruby|busybox)\b|>>?|<<</i;
   for (const prefix of PROTECTED_WRITE_PREFIXES) {
     const escaped = prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const pathRe = new RegExp(`(^|[\\s"'=;])${escaped}([/\\s"'*;]|$)`, "i");
-    if (pathRe.test(lower) && mutatingVerb.test(lower)) {
+    const pathRe = new RegExp(`(^|[\\s"'=;()])${escaped}([/\\s"'*;)]|$)`, "i");
+    if (pathRe.test(lower) && mutatingVerb.test(unquotedLower)) {
       return `mutating/scripted access to protected path '${prefix}' is blocked by anti-brick guardrail.`;
     }
   }
   return "";
 }
 
+function checkCommandAntiBrick(cmd) {
+  const raw = String(cmd || "");
+  if (!raw.trim()) return "";
+  const wholeCompact = raw.replace(/\\(.)/g, "$1").replace(/\s+/g, " ").trim();
+  if (/:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/.test(wholeCompact)) {
+    return "fork bomb pattern is blocked.";
+  }
+
+  const parsed = splitShellStatements(raw);
+  if (!parsed.ok) {
+    // Malformed / unclosed quotes or subshells fail closed on the entire raw command string.
+    return checkSingleSubcommandAntiBrick(raw, { allowRedirStrip: false });
+  }
+  for (const stmt of parsed.statements) {
+    const reason = checkSingleSubcommandAntiBrick(stmt, { allowRedirStrip: true });
+    if (reason) return reason;
+  }
+  return "";
+}
+
 function readOnlyChatCall(name, args, server) {
-  return CHAT_SERVERS.has(server) && CHAT_READONLY_TOOLS.has(name);
+  return (isChatReadOnlyServer(server) && CHAT_READONLY_TOOLS.has(name))
+    || (isMemoryReadOnlyServer(server) && MEMORY_READONLY_TOOLS.has(name));
 }
 
 function directChatServer(name) {
-  return /^mcp(?:__|_)(hepcat-chat|hepcat-bot_chat)(?:__|_)/.exec(name)?.[1];
+  const server = DIRECT_HEPCAT_TOOL_RE.exec(String(name || ""))?.groups?.server || "";
+  return (isChatReadOnlyServer(server) || isMemoryReadOnlyServer(server)) ? server : undefined;
 }
 
 // Canonical methods are the same for a directly named tool and lazy dispatch.
@@ -301,7 +824,7 @@ function wrappedMcpCall(input) {
   let args = fields.length ? input[fields[0]] : {};
   if (typeof args === "string") args = JSON.parse(args);
   if (!args || typeof args !== "object" || Array.isArray(args)) throw new Error("Expected MCP arguments");
-  const chat = ["hepcat-bot_hepcat", "hepcat-bot_chat", "hepcat", "hepcat-chat"].includes(server);
+  const chat = HEPCAT_SERVER_RE.test(server);
   return { server, chat, name, args };
 }
 
@@ -320,15 +843,19 @@ function validateToolOperation(name, toolArgs, trustedOwner, baseDir) {
   const cwd = toolArgs.cwd || toolArgs.Cwd || toolArgs.WorkingDirectory || toolArgs.working_directory || baseDir;
   if (name === "call_mcp_tool") {
     const call = wrappedMcpCall(toolArgs);
-    if (call.chat) return readOnlyChatCall(call.name, call.args, call.server) ? "" : "Unscoped QQ tool.";
+    if (call.chat) {
+      if (readOnlyChatCall(call.name, call.args, call.server)) return "";
+      if (trustedOwner && isChatReadOnlyServer(call.server) && !BLOCKED_QQ_TOOLS.has(call.name)) return "";
+      return "Unscoped QQ tool.";
+    }
     const inner = call.name;
     if (call.server === "agy-fast" || agyFastMethod(inner)) {
       if (!trustedOwner || call.server !== "agy-fast" || !agyFastMethod(inner)) return "Unapproved agy-fast operation.";
       const dispatchDir = toolArgs.cwd == null ? baseDir : agyPath(toolArgs.cwd, baseDir);
       return checkAntiBrickGuard(inner, call.args, true, dispatchDir);
     }
-    if (!["run_command", "bash", "sh", "write_file", "edit_file", "replace_file_content",
-          "multi_replace_file_content", "read_file", "view_file", "search_web"].includes(inner)) {
+    if (!["run_command", "bash", "sh", "write_file", "write_to_file", "edit_file", "replace_file_content",
+          "multi_replace_file_content", "delete_file", "remove_file", "move_file", "read_file", "view_file", "search_web"].includes(inner)) {
       return "MCP operation has no approved safety policy.";
     }
     const innerDir = call.args.cwd || call.args.Cwd || call.args.WorkingDirectory || call.args.working_directory;
@@ -344,17 +871,32 @@ function validateToolOperation(name, toolArgs, trustedOwner, baseDir) {
   if (name === "run_command" || name === "bash" || name === "sh") {
     const cmd = toolArgs?.CommandLine || toolArgs?.command || toolArgs?.cmd || "";
     if (typeof cmd !== "string" || !cmd.trim()) return "Explicit command required.";
+    const cwdHit = isProtectedWritePath(cwd, baseDir);
+    if (cwdHit) return `running command in protected directory '${cwdHit}' is blocked by anti-brick guardrail.`;
     return checkCommandAntiBrick(cmd);
   }
   if (
     name === "write_file" ||
+    name === "write_to_file" ||
     name === "edit_file" ||
     name === "replace_file_content" ||
-    name === "multi_replace_file_content"
+    name === "multi_replace_file_content" ||
+    name === "delete_file" ||
+    name === "remove_file" ||
+    name === "move_file"
   ) {
-    const p = toolArgs?.Path || toolArgs?.path || toolArgs?.TargetFile || toolArgs?.AbsolutePath || "";
-    const hit = isProtectedWritePath(p || toolArgs.file_path, cwd);
-    if (hit) return `writing to protected path '${hit}' is blocked by anti-brick guardrail.`;
+    const candidates = [
+      toolArgs?.Path, toolArgs?.path, toolArgs?.TargetFile, toolArgs?.AbsolutePath, toolArgs?.file_path,
+      ...(name === "move_file" ? [toolArgs?.source, toolArgs?.destination, toolArgs?.from, toolArgs?.to, toolArgs?.SourcePath, toolArgs?.DestinationPath] : []),
+    ].filter((v) => v !== undefined && v !== null && String(v).trim() !== "");
+    if (candidates.length === 0) {
+      const hit = isProtectedWritePath("", cwd);
+      if (hit) return `writing to protected path '${hit}' is blocked by anti-brick guardrail.`;
+    }
+    for (const p of candidates) {
+      const hit = isProtectedWritePath(p, cwd);
+      if (hit) return `writing to protected path '${hit}' is blocked by anti-brick guardrail.`;
+    }
   }
   return "";
 }
@@ -377,6 +919,11 @@ function isAllowedInRestrictedSession(toolName, toolArgs) {
     const rawPath = String(toolArgs?.Path || toolArgs?.path || toolArgs?.AbsolutePath || "").trim();
     if (!rawPath) return false;
     const p = readPathKey(resolvedPath(rawPath, toolArgs.cwd || toolArgs.Cwd));
+    // Never allow restricted sessions to read credentials or session scope maps even via symlink/subdir.
+    const baseName = p.split("/").pop() || "";
+    if (["cookies.json", "biliup-cookies.json", "web-panel.token", "bot-config.json", "owner-sessions.json", "restricted-sessions.json"].includes(baseName)) {
+      return false;
+    }
     const mcp = readPathKey(path.join(os.homedir(), ".gemini", "antigravity", "mcp"));
     if (p.startsWith(mcp + "/hepcat-bot_hepcat/") || p.startsWith(mcp + "/hepcat/")) {
       return true;
@@ -469,4 +1016,4 @@ if (invokedAsHook) try {
   respond({ decision: "deny", reason: "Could not validate QQ tool request." });
 }
 
-export { checkAntiBrickGuard };
+export { checkAntiBrickGuard, checkCommandAntiBrick };
